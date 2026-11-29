@@ -585,11 +585,17 @@ class PurchaseController extends Controller
                 'mrp' => (int) ($item['mrp'] ?? 0),
                 'barcode' => $item['barcode'] ?? null,
                 'barcodeSnapshot' => $item['barcode'] ?? null,
-                'batch_number' => $item['batch_number'] ?? null,
-                'manufacturing_date' => $item['manufacturing_date'] ?? null,
-                'expiry_date' => $item['expiry_date'] ?? null,
-                'storageType' => 'OUTLET',
-                'storageLocationId' => $outletId,
+                'batch_number' => $item['batch_number'] ?? $item['internal_batch_no'] ?? $item['internalBatchNo'] ?? $item['supplier_lot_no'] ?? $item['supplierLotNo'] ?? null,
+                'internalBatchNo' => $item['internal_batch_no'] ?? $item['internalBatchNo'] ?? $item['batch_number'] ?? null,
+                'supplierLotNo' => $item['supplier_lot_no'] ?? $item['supplierLotNo'] ?? null,
+                'manufacturing_date' => $item['manufacturing_date'] ?? $item['manufacturingDate'] ?? $item['mfg_date'] ?? null,
+                'manufacturingDate' => $item['manufacturing_date'] ?? $item['manufacturingDate'] ?? $item['mfg_date'] ?? null,
+                'expiry_date' => $item['expiry_date'] ?? $item['expiryDate'] ?? $item['exp_date'] ?? null,
+                'expiryDate' => $item['expiry_date'] ?? $item['expiryDate'] ?? $item['exp_date'] ?? null,
+                'storageType' => $item['storage_type'] ?? $item['storageType'] ?? 'OUTLET',
+                'storageLocationId' => $item['storage_location_id'] ?? $item['storageLocationId'] ?? $outletId,
+                'rackId' => $item['rack_id'] ?? $item['rackId'] ?? null,
+                'rack_id' => $item['rack_id'] ?? $item['rackId'] ?? null,
             ];
         }
 
@@ -1616,6 +1622,105 @@ class PurchaseController extends Controller
                             'payload' => json_encode($pPayload),
                         ]);
                     }
+                }
+
+                // Inventory Batches and Movements
+                $itemId = (string) ($item['purchaseItemId'] ?? $item['goodsReceiptItemId'] ?? ('LINE_'.Str::random(16)));
+                $batchId = "BATCH_{$id}_{$itemId}";
+                $bStorageType = $item['storageType'] ?? $item['storage_type'] ?? 'OUTLET';
+                $bStorageLocationId = $item['storageLocationId'] ?? $item['storage_location_id'] ?? $outletId;
+                $bRackId = $item['rackId'] ?? $item['rack_id'] ?? null;
+                $bSupplierLotNo = $item['supplierLotNo'] ?? $item['supplier_lot_no'] ?? null;
+                $bInternalBatchNo = $item['internalBatchNo'] ?? $item['internal_batch_no'] ?? $item['batch_number'] ?? $bSupplierLotNo;
+                $bMfgDate = $item['manufacturingDate'] ?? $item['manufacturing_date'] ?? $item['mfg_date'] ?? null;
+                $bExpDate = $item['expiryDate'] ?? $item['expiry_date'] ?? $item['exp_date'] ?? null;
+
+                if (Schema::hasTable('inventory_batches')) {
+                    DB::table('inventory_batches')->updateOrInsert(
+                        ['id' => $batchId],
+                        [
+                            'document_path' => "inventory_batches/{$batchId}",
+                            'business_id' => $businessId,
+                            'outlet_id' => $outletId,
+                            'tenant_id' => $userId,
+                            'product_id' => $pId,
+                            'status' => 'AVAILABLE',
+                            'created_at' => $dbNow,
+                            'updated_at' => $dbNow,
+                            'is_deleted' => 0,
+                            'payload' => json_encode(['fields' => [
+                                'batchId' => $batchId,
+                                'tenantId' => $userId,
+                                'businessId' => $businessId,
+                                'outletId' => $outletId,
+                                'purchaseId' => $id,
+                                'purchaseBillId' => $id,
+                                'purchaseItemId' => $itemId,
+                                'supplierId' => $supplierId,
+                                'productId' => $pId,
+                                'variantId' => $vId,
+                                'barcodeSnapshot' => $item['barcode'] ?? null,
+                                'barcode' => $item['barcode'] ?? null,
+                                'internalBatchNo' => $bInternalBatchNo,
+                                'batchNumber' => $bInternalBatchNo,
+                                'supplierLotNo' => $bSupplierLotNo,
+                                'receivedQty' => $baseQuantity,
+                                'availableQty' => $baseQuantity,
+                                'availableQuantity' => $baseQuantity,
+                                'purchaseRate' => $rate,
+                                'mrp' => (int) ($item['mrp'] ?? 0),
+                                'sellingPrice' => (int) ($item['sellingPrice'] ?? 0),
+                                'manufacturingDate' => $bMfgDate,
+                                'mfgDate' => $bMfgDate,
+                                'expiryDate' => $bExpDate,
+                                'storageType' => $bStorageType,
+                                'storageLocationId' => $bStorageLocationId,
+                                'rackId' => $bRackId,
+                                'receivedDate' => $now,
+                                'status' => 'AVAILABLE',
+                                'isDeleted' => false,
+                                'createdAt' => $now,
+                                'updatedAt' => $now,
+                            ]]),
+                        ]
+                    );
+                }
+
+                if (Schema::hasTable('inventory_batch_movements')) {
+                    $movementId = "BATCH_MOVEMENT_PURCHASE_RECEIPT_{$id}_{$itemId}";
+                    DB::table('inventory_batch_movements')->updateOrInsert(
+                        ['id' => $movementId],
+                        [
+                            'document_path' => "inventory_batch_movements/{$movementId}",
+                            'business_id' => $businessId,
+                            'outlet_id' => $outletId,
+                            'tenant_id' => $userId,
+                            'product_id' => $pId,
+                            'status' => 'COMPLETED',
+                            'created_at' => $dbNow,
+                            'updated_at' => $dbNow,
+                            'is_deleted' => 0,
+                            'payload' => json_encode(['fields' => [
+                                'movementId' => $movementId,
+                                'tenantId' => $userId,
+                                'businessId' => $businessId,
+                                'outletId' => $outletId,
+                                'batchId' => $batchId,
+                                'productId' => $pId,
+                                'variantId' => $vId,
+                                'movementType' => 'PURCHASE_RECEIPT',
+                                'quantity' => $baseQuantity,
+                                'direction' => 'IN',
+                                'referenceType' => 'GOODS_RECEIPT',
+                                'referenceId' => $grnId,
+                                'referenceItemId' => "{$grnId}_{$itemId}",
+                                'locationType' => $bStorageType,
+                                'locationId' => $bStorageLocationId,
+                                'rackId' => $bRackId,
+                                'createdAt' => $now,
+                            ]]),
+                        ]
+                    );
                 }
             }
         });
