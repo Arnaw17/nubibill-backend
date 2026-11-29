@@ -1672,7 +1672,7 @@ class SuperAdminMasterDataController extends Controller
     public function storeSpecificationTemplate(Request $request): JsonResponse
     {
         $validated = $request->validate([
-            'category_id' => 'required|string|exists:categories,id',
+            'category_id' => 'required|string|exists:product_categories,id',
             'business_type_id' => 'nullable|string|exists:business_types,id',
             'field_key' => 'required|string|max:64',
             'field_label' => 'required|string|max:128',
@@ -1721,7 +1721,7 @@ class SuperAdminMasterDataController extends Controller
         $old = $template->toArray();
 
         $validated = $request->validate([
-            'category_id' => 'sometimes|required|string|exists:categories,id',
+            'category_id' => 'sometimes|required|string|exists:product_categories,id',
             'business_type_id' => 'nullable|string|exists:business_types,id',
             'field_key' => 'sometimes|required|string|max:64',
             'field_label' => 'sometimes|required|string|max:128',

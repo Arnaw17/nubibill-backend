@@ -10,7 +10,7 @@ class CategorySpecificationTemplatesSeeder extends Seeder
 {
     public function run(): void
     {
-        $categories = DB::table('categories')->get();
+        $categories = DB::table('product_categories')->get();
 
         $templatesByKeyword = [
             'paint' => [
