@@ -1,0 +1,41 @@
+{
+    "timestamp": "2026-11-29 21:42:01",
+    "tables": {
+        "central_product_master_verified": {
+            "count": 1305,
+            "sample_first_id": "CPM-006B2EA3340590B9"
+        },
+        "units": {
+            "count": 31,
+            "sample_first_id": "SYS_UNIT_BAG"
+        },
+        "product_subcategories": {
+            "count": 171,
+            "sample_first_id": "SYS_SUB_ACC_ELECTRICAL"
+        },
+        "brands": {
+            "count": 8,
+            "sample_first_id": "SYS_BRAND_ASIAN_PAINTS"
+        },
+        "products": {
+            "count": 1,
+            "sample_first_id": "PROD-ICBT3PA9HXUFWQ2VINVAEXY0"
+        },
+        "outlet_products": {
+            "count": 1,
+            "sample_first_id": "OP_rotfb5y1bdunmwb2"
+        },
+        "inventory_batches": {
+            "count": 0,
+            "sample_first_id": null
+        },
+        "purchase_bill_items": {
+            "count": 4,
+            "sample_first_id": "LINE_EL3chRNlqGNcsWNo_0"
+        },
+        "invoice_items": {
+            "count": 13,
+            "sample_first_id": "REQ_REQ_1795455377794355_0"
+        }
+    }
+}

@@ -714,12 +714,18 @@ class InvoiceCreationService
                         ]),
                     ]),
                 ];
+                if (Schema::hasColumn('invoice_items', 'variant_id')) {
+                    $invItemRow['variant_id'] = $line['variantId'] ?? $line['variant_id'] ?? null;
+                }
                 if ($hasInvItemUnitCols) {
                     $invItemRow['unit_id'] = $line['unitId'] ?? null;
                     $invItemRow['unit_symbol'] = $line['unitSymbol'] ?? ($line['unit'] ?? null);
                     $invItemRow['unit_display_name'] = $line['unitDisplayName'] ?? null;
                     $invItemRow['conversion_factor'] = $line['conversionFactor'] ?? 1.0;
                     $invItemRow['base_quantity'] = $line['baseQuantity'] ?? ($line['quantity'] ?? 0);
+                }
+                if (Schema::hasColumn('invoice_items', 'effective_base_unit_cost')) {
+                    $invItemRow['effective_base_unit_cost'] = $line['effectiveBaseUnitCost'] ?? null;
                 }
                 DB::table('invoice_items')->insert($invItemRow);
             }
@@ -872,13 +878,40 @@ class InvoiceCreationService
                 $qtyBase = (float) ($line['quantityBase'] ?? $qty);
                 $unitSymbol = (string) ($line['unitSymbol'] ?? $line['unit'] ?? 'PCS');
                 $baseUnitSymbol = (string) ($line['baseUnitSymbol'] ?? $unitSymbol);
-                if ($qtyBase <= 0 || ($line['trackStock'] ?? true) === false) {
-                    continue;
-                }
-
                 $parsedVar = $stockSvc->parseSyntheticVariantId($vId);
                 $cleanVId = $parsedVar['cleanVariantId'];
                 $resolvedPid = trim((string) $pId) !== '' ? trim((string) $pId) : $parsedVar['derivedProductId'];
+
+                // Service Recipe / BOM consumption (Salon / Hotel operations)
+                if (Schema::hasTable('service_recipes') && $resolvedPid !== '') {
+                    $recipe = DB::table('service_recipes')
+                        ->where('business_id', $businessId)
+                        ->where('is_deleted', 0)
+                        ->where('status', 'ACTIVE')
+                        ->where(function ($q) use ($resolvedPid, $cleanVId) {
+                            $q->where('service_product_id', $resolvedPid);
+                            if ($cleanVId) {
+                                $q->orWhere('service_variant_id', $cleanVId);
+                            }
+                        })
+                        ->first();
+
+                    if ($recipe) {
+                        $stockSvc->consumeServiceRecipe(
+                            $businessId,
+                            $outletId,
+                            $recipe->id,
+                            $qty,
+                            $invoiceId,
+                            $userId
+                        );
+                        continue;
+                    }
+                }
+
+                if ($qtyBase <= 0 || ($line['trackStock'] ?? true) === false) {
+                    continue;
+                }
 
                 $meta = $resolvedPid !== '' ? $stockSvc->resolveProductMeta($businessId, $resolvedPid) : [
                     'behaviour' => $parsedVar['isUnifiedPrefix']
@@ -919,6 +952,34 @@ class InvoiceCreationService
                     }
 
                     $newStockMilli = max(0, $currStockMilli - $milliQty);
+
+                    // Batch allocation & FIFO costing policy (Rule 10)
+                    $costingPolicy = 'FIFO';
+                    $businessRow = DB::table('businesses')->where('id', $businessId)->first();
+                    if ($businessRow && !empty($businessRow->costing_policy)) {
+                        $costingPolicy = $businessRow->costing_policy;
+                    }
+
+                    $allocRes = $stockSvc->allocateStockBatches(
+                        $businessId,
+                        $outletId,
+                        $pId,
+                        $targetVariantId,
+                        $qtyBase,
+                        $costingPolicy
+                    );
+
+                    if (!empty($allocRes['allocations'])) {
+                        $stockSvc->deductBatches($allocRes['allocations']);
+                    }
+
+                    $effectiveUnitCostPaise = (int) ($allocRes['effectiveUnitCostPaise'] ?? 0);
+                    if ($effectiveUnitCostPaise > 0 && Schema::hasColumn('invoice_items', 'effective_base_unit_cost')) {
+                        DB::table('invoice_items')
+                            ->where('id', $line['itemId'])
+                            ->update(['effective_base_unit_cost' => $effectiveUnitCostPaise]);
+                    }
+
                     $sbPayload = json_decode($stockRow->payload, true) ?: [];
                     $sbFields = $sbPayload['fields'] ?? [];
                     $oldVal = (int) ($sbFields['totalValue'] ?? 0);
@@ -995,6 +1056,7 @@ class InvoiceCreationService
                     }
 
                     $movementId = 'STM-'.strtoupper(Str::random(24));
+                    $primaryBatchId = !empty($allocRes['allocations']) ? $allocRes['allocations'][0]['batch_id'] : null;
                     $movInsert = [
                         'id' => $movementId,
                         'document_path' => "stock_movements/{$movementId}",
@@ -1022,6 +1084,10 @@ class InvoiceCreationService
                                 'originalVariantId' => $vId ?: null,
                                 'inventoryBehaviour' => $invBehaviour,
                                 'type' => 'SALE',
+                                'batchId' => $primaryBatchId,
+                                'batchAllocations' => $allocRes['allocations'] ?? [],
+                                'effectiveBaseUnitCost' => $effectiveUnitCostPaise,
+                                'cogsPaise' => $allocRes['totalCogsPaise'] ?? 0,
                                 'qtyBase' => -$milliQty,
                                 'quantity' => -$qty,
                                 'unit' => $unitSymbol,
@@ -1038,6 +1104,12 @@ class InvoiceCreationService
                             ],
                         ]),
                     ];
+                    if (Schema::hasColumn('stock_movements', 'batch_id') && $primaryBatchId) {
+                        $movInsert['batch_id'] = $primaryBatchId;
+                    }
+                    if (Schema::hasColumn('stock_movements', 'effective_base_unit_cost') && $effectiveUnitCostPaise > 0) {
+                        $movInsert['effective_base_unit_cost'] = $effectiveUnitCostPaise;
+                    }
                     if (Schema::hasColumn('stock_movements', 'inventory_behaviour')) {
                         $movInsert['inventory_behaviour'] = $invBehaviour;
                     }

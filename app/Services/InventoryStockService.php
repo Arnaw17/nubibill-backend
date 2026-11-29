@@ -1393,4 +1393,264 @@ class InventoryStockService
             'items' => $itemsReport,
         ];
     }
+
+    /**
+     * Allocate stock from active inventory batches based on configurable costing policy (FIFO or WEIGHTED_AVERAGE).
+     *
+     * @return array{success:bool,allocations:array,totalAllocatedQty:float,effectiveUnitCostPaise:int,totalCogsPaise:int,shortfall:float}
+     */
+    public function allocateStockBatches(
+        string $businessId,
+        ?string $outletId,
+        string $productId,
+        ?string $variantId,
+        float $baseQtyRequested,
+        string $policy = 'FIFO'
+    ): array {
+        if ($baseQtyRequested <= 0.00001) {
+            return [
+                'success' => true,
+                'allocations' => [],
+                'totalAllocatedQty' => 0.0,
+                'effectiveUnitCostPaise' => 0,
+                'totalCogsPaise' => 0,
+                'shortfall' => 0.0,
+            ];
+        }
+
+        if (!Schema::hasTable('inventory_batches')) {
+            return [
+                'success' => true,
+                'allocations' => [],
+                'totalAllocatedQty' => $baseQtyRequested,
+                'effectiveUnitCostPaise' => 0,
+                'totalCogsPaise' => 0,
+                'shortfall' => 0.0,
+            ];
+        }
+
+        $query = DB::table('inventory_batches')
+            ->where('business_id', $businessId)
+            ->where('is_deleted', 0)
+            ->whereIn(DB::raw('UPPER(COALESCE(status, ""))'), ['ACTIVE', 'APPROVED'])
+            ->where('remaining_quantity', '>', 0);
+
+        if ($outletId && $outletId !== 'ALL') {
+            $query->where('outlet_id', $outletId);
+        }
+
+        // Match product and variant
+        $query->where(function ($q) use ($productId, $variantId) {
+            $q->where('product_id', $productId);
+            if ($variantId && !str_starts_with($variantId, 'UNIFIED_')) {
+                $q->where('variant_id', $variantId);
+            }
+        });
+
+        if (strtoupper($policy) === 'FIFO') {
+            $query->orderByRaw('COALESCE(mfg_date, created_at) ASC')->orderBy('id', 'ASC');
+        } else {
+            // Default chronological
+            $query->orderBy('created_at', 'ASC');
+        }
+
+        $batches = $query->lockForUpdate()->get();
+
+        $allocations = [];
+        $remainingNeeded = $baseQtyRequested;
+        $totalAllocated = 0.0;
+        $totalCostPaise = 0;
+
+        foreach ($batches as $batch) {
+            if ($remainingNeeded <= 0.00001) {
+                break;
+            }
+
+            $avail = (float)$batch->remaining_quantity;
+            if ($avail <= 0.00001) {
+                continue;
+            }
+
+            $take = min($remainingNeeded, $avail);
+            $unitCost = (int)($batch->cost_per_base_unit ?? 0);
+            $lineCostPaise = (int)round($take * $unitCost);
+
+            $allocations[] = [
+                'batch_id' => $batch->id,
+                'batch_number' => $batch->batch_number,
+                'allocated_quantity' => $take,
+                'unit_cost_paise' => $unitCost,
+                'line_cost_paise' => $lineCostPaise,
+                'remaining_after' => $avail - $take,
+            ];
+
+            $totalAllocated += $take;
+            $totalCostPaise += $lineCostPaise;
+            $remainingNeeded -= $take;
+        }
+
+        $effectiveCostPaise = $totalAllocated > 0 ? (int)round($totalCostPaise / $totalAllocated) : 0;
+        $shortfall = max(0.0, $remainingNeeded);
+
+        return [
+            'success' => $shortfall <= 0.00001,
+            'allocations' => $allocations,
+            'totalAllocatedQty' => $totalAllocated,
+            'effectiveUnitCostPaise' => $effectiveCostPaise,
+            'totalCogsPaise' => $totalCostPaise,
+            'shortfall' => $shortfall,
+        ];
+    }
+
+    /**
+     * Deduct batch quantities after successful stock allocation.
+     */
+    public function deductBatches(array $allocations): void
+    {
+        if (empty($allocations) || !Schema::hasTable('inventory_batches')) {
+            return;
+        }
+
+        foreach ($allocations as $alloc) {
+            $batchId = $alloc['batch_id'] ?? null;
+            $deductQty = (float)($alloc['allocated_quantity'] ?? 0);
+
+            if ($batchId && $deductQty > 0) {
+                DB::table('inventory_batches')
+                    ->where('id', $batchId)
+                    ->decrement('remaining_quantity', $deductQty);
+            }
+        }
+    }
+
+    /**
+     * Restore batch stock during returns or cancellations.
+     */
+    public function restoreBatchStock(string $batchId, float $qtyToRestore): void
+    {
+        if ($qtyToRestore <= 0.00001 || !Schema::hasTable('inventory_batches')) {
+            return;
+        }
+
+        $batch = DB::table('inventory_batches')->where('id', $batchId)->first();
+        if ($batch) {
+            $initial = (float)$batch->initial_quantity;
+            $newRemaining = min($initial, (float)$batch->remaining_quantity + $qtyToRestore);
+            DB::table('inventory_batches')
+                ->where('id', $batchId)
+                ->update([
+                    'remaining_quantity' => $newRemaining,
+                    'updated_at' => now(),
+                ]);
+        }
+    }
+
+    /**
+     * Consume service recipe / BOM for Salon or Hotel operations (Rule 7 & 8).
+     *
+     * @return array{success:bool,recipe_id:string,service_count:float,consumed_items:array}
+     */
+    public function consumeServiceRecipe(
+        string $businessId,
+        string $outletId,
+        string $recipeId,
+        float $serviceCount = 1.0,
+        ?string $referenceId = null,
+        ?string $userId = null
+    ): array {
+        if (!Schema::hasTable('service_recipes') || !Schema::hasTable('service_recipe_items')) {
+            return ['success' => false, 'error' => 'Recipe tables not found'];
+        }
+
+        $recipe = DB::table('service_recipes')
+            ->where('id', $recipeId)
+            ->where('business_id', $businessId)
+            ->where('is_deleted', 0)
+            ->first();
+
+        if (!$recipe) {
+            return ['success' => false, 'error' => "Recipe {$recipeId} not found"];
+        }
+
+        $items = DB::table('service_recipe_items')
+            ->where('recipe_id', $recipeId)
+            ->where('is_deleted', 0)
+            ->get();
+
+        $consumedReport = [];
+        $now = now();
+        $dbNow = $now->toDateTimeString();
+
+        foreach ($items as $item) {
+            $totalConsume = (float)$item->consumed_quantity * $serviceCount;
+            $baseQty = (float)$item->base_quantity * $serviceCount;
+
+            $pId = $item->consumed_product_id;
+            $vId = $item->consumed_variant_id;
+
+            // Deduct from stock_balances
+            $target = $this->inspectStockTarget($businessId, $outletId, $pId, $vId);
+            $stockRow = $target['canonicalRow'];
+
+            $balanceAfterUnits = 0.0;
+            if ($stockRow) {
+                $currStockMilli = $target['totalMilli'];
+                $milliQty = $this->unitService->toMilliUnits($baseQty);
+                $newStockMilli = max(0, $currStockMilli - $milliQty);
+                $balanceAfterUnits = $this->unitService->fromMilliUnits($newStockMilli);
+
+                DB::table('stock_balances')
+                    ->where('id', $stockRow->id)
+                    ->update([
+                        'quantity_on_hand' => $balanceAfterUnits,
+                        'updated_at' => $dbNow,
+                    ]);
+            }
+
+            // Allocate batches if available
+            $allocResult = $this->allocateStockBatches($businessId, $outletId, $pId, $vId, $baseQty, 'FIFO');
+            if (!empty($allocResult['allocations'])) {
+                $this->deductBatches($allocResult['allocations']);
+            }
+
+            // Record immutable stock movement
+            $movementId = 'STM-'.strtoupper(\Illuminate\Support\Str::random(24));
+            DB::table('stock_movements')->insert([
+                'id' => $movementId,
+                'document_path' => "stock_movements/{$movementId}",
+                'business_id' => $businessId,
+                'outlet_id' => $outletId,
+                'product_id' => $pId,
+                'variant_id' => $vId,
+                'type' => 'service_consumption',
+                'qty_change' => -$baseQty,
+                'balance_after' => $balanceAfterUnits,
+                'reference_type' => 'service_recipe',
+                'reference_id' => $referenceId ?: $recipeId,
+                'condition' => 'consumed',
+                'effective_base_unit_cost' => $allocResult['effectiveUnitCostPaise'] ?? 0,
+                'created_by' => $userId,
+                'created_at' => $dbNow,
+                'updated_at' => $dbNow,
+            ]);
+
+            $consumedReport[] = [
+                'consumed_product_id' => $pId,
+                'consumed_variant_id' => $vId,
+                'consumed_quantity' => $totalConsume,
+                'unit_id' => $item->unit_id,
+                'base_quantity' => $baseQty,
+                'cogs_paise' => $allocResult['totalCogsPaise'] ?? 0,
+                'movement_id' => $movementId,
+            ];
+        }
+
+        return [
+            'success' => true,
+            'recipe_id' => $recipeId,
+            'recipe_name' => $recipe->name,
+            'service_count' => $serviceCount,
+            'consumed_items' => $consumedReport,
+        ];
+    }
 }

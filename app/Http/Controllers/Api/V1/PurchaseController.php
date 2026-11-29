@@ -746,6 +746,12 @@ class PurchaseController extends Controller
                         'tenantId' => $userId,
                     ])]),
                 ];
+                if (Schema::hasColumn('purchase_bill_items', 'product_id')) {
+                    $pbItemRow['product_id'] = $item['productId'] ?? $item['product_id'] ?? null;
+                }
+                if (Schema::hasColumn('purchase_bill_items', 'variant_id')) {
+                    $pbItemRow['variant_id'] = $item['variantId'] ?? $item['variant_id'] ?? null;
+                }
                 if (Schema::hasColumn('purchase_bill_items', 'quantity')) {
                     $pbItemRow['quantity'] = $item['quantity'] ?? 0;
                 }
@@ -1054,6 +1060,18 @@ class PurchaseController extends Controller
                     }
                     if (Schema::hasColumn('inventory_batches', 'expiry_date')) {
                         $pcBatchData['expiry_date'] = $batchExpiryDate;
+                    }
+                    if (Schema::hasColumn('inventory_batches', 'exp_date')) {
+                        $pcBatchData['exp_date'] = $batchExpiryDate;
+                    }
+                    if (Schema::hasColumn('inventory_batches', 'cost_per_base_unit')) {
+                        $pcBatchData['cost_per_base_unit'] = $effectiveBaseCostPaise;
+                    }
+                    if (Schema::hasColumn('inventory_batches', 'initial_quantity')) {
+                        $pcBatchData['initial_quantity'] = $baseQtyUnits;
+                    }
+                    if (Schema::hasColumn('inventory_batches', 'remaining_quantity')) {
+                        $pcBatchData['remaining_quantity'] = $baseQtyUnits;
                     }
                     if (Schema::hasColumn('inventory_batches', 'purchase_rate')) {
                         $pcBatchData['purchase_rate'] = $batchCostRupees;

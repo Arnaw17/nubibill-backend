@@ -26,6 +26,7 @@ use App\Http\Controllers\Api\V1\QuotationController;
 use App\Http\Controllers\Api\V1\ReportController;
 use App\Http\Controllers\Api\V1\ReturnController;
 use App\Http\Controllers\Api\V1\ReturnReasonController;
+use App\Http\Controllers\Api\V1\ServiceRecipeController;
 use App\Http\Controllers\Api\V1\StorageController;
 use App\Http\Controllers\Api\V1\ComplaintController;
 use App\Http\Controllers\Api\V1\SuperAdminMasterDataController;
@@ -280,6 +281,13 @@ Route::prefix('v1')->group(function () {
             ->middleware('permission:stock_movement.read,inventory.read,inventory.view,inventory');
         Route::post('/inventory/batch-movements', [InventoryController::class, 'recordBatchMovement'])
             ->middleware('permission:inventory.transfer,inventory.adjust,stock_movement.create');
+
+        // Service Recipes / BOM Routes (Salon & Hotel operations)
+        Route::get('/service-recipes', [ServiceRecipeController::class, 'index']);
+        Route::get('/service-recipes/{id}', [ServiceRecipeController::class, 'show']);
+        Route::post('/service-recipes', [ServiceRecipeController::class, 'store']);
+        Route::put('/service-recipes/{id}', [ServiceRecipeController::class, 'update']);
+        Route::delete('/service-recipes/{id}', [ServiceRecipeController::class, 'destroy']);
 
         // Employees, Roles & Permissions Routes
         Route::get('/employees', [EmployeeController::class, 'index'])

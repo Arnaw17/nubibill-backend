@@ -299,10 +299,12 @@ class SyncController extends Controller
 
         $row = [
             'id' => $id,
-            'document_path' => $docPath,
             'payload' => json_encode($payload),
             'updated_at' => $now,
         ];
+        if (Schema::hasColumn($table, 'document_path')) {
+            $row['document_path'] = $docPath;
+        }
 
         // Specific mapping for stock_movements
         if ($table === 'stock_movements') {
@@ -356,6 +358,38 @@ class SyncController extends Controller
                     $isMilli = $scale === 'MILLI' || ($scale !== 'UNIT' && abs((float) $rawQoh) >= 1000);
                     $row['quantity_on_hand'] = $isMilli ? round(((float) $rawQoh) / 1000.0, 3) : round((float) $rawQoh, 3);
                 }
+            }
+        } elseif ($table === 'inventory_batches') {
+            if (Schema::hasColumn($table, 'batch_number')) {
+                $row['batch_number'] = $decoded['batchNumber'] ?? $decoded['batch_number'] ?? ($existing->batch_number ?? null);
+            }
+            if (Schema::hasColumn($table, 'cost_per_base_unit')) {
+                $row['cost_per_base_unit'] = isset($decoded['costPerBaseUnit']) ? (int) $decoded['costPerBaseUnit'] : (isset($decoded['cost_per_base_unit']) ? (int) $decoded['cost_per_base_unit'] : ($existing->cost_per_base_unit ?? null));
+            }
+            if (Schema::hasColumn($table, 'initial_quantity')) {
+                $row['initial_quantity'] = isset($decoded['initialQuantity']) ? (float) $decoded['initialQuantity'] : (isset($decoded['initialQty']) ? (float) $decoded['initialQty'] : (isset($decoded['quantity']) ? (float) $decoded['quantity'] : ($existing->initial_quantity ?? null)));
+            }
+            if (Schema::hasColumn($table, 'remaining_quantity')) {
+                $row['remaining_quantity'] = isset($decoded['remainingQuantity']) ? (float) $decoded['remainingQuantity'] : (isset($decoded['remainingQty']) ? (float) $decoded['remainingQty'] : ($row['initial_quantity'] ?? ($existing->remaining_quantity ?? null)));
+            }
+            if (Schema::hasColumn($table, 'mfg_date')) {
+                $row['mfg_date'] = !empty($decoded['mfgDate']) ? date('Y-m-d', strtotime($decoded['mfgDate'])) : ($existing->mfg_date ?? null);
+            }
+            if (Schema::hasColumn($table, 'exp_date')) {
+                $row['exp_date'] = !empty($decoded['expDate']) ? date('Y-m-d', strtotime($decoded['expDate'])) : ($existing->exp_date ?? null);
+            }
+        } elseif ($table === 'service_recipes') {
+            if (Schema::hasColumn($table, 'name')) {
+                $row['name'] = $decoded['name'] ?? ($existing->name ?? '');
+            }
+            if (Schema::hasColumn($table, 'service_product_id')) {
+                $row['service_product_id'] = $decoded['serviceProductId'] ?? $decoded['service_product_id'] ?? ($existing->service_product_id ?? '');
+            }
+            if (Schema::hasColumn($table, 'service_variant_id')) {
+                $row['service_variant_id'] = $decoded['serviceVariantId'] ?? $decoded['service_variant_id'] ?? ($existing->service_variant_id ?? null);
+            }
+            if (Schema::hasColumn($table, 'description')) {
+                $row['description'] = $decoded['description'] ?? ($existing->description ?? null);
             }
         } elseif ($table === 'invoice_items') {
             if (Schema::hasColumn($table, 'invoice_id')) {

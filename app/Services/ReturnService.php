@@ -519,7 +519,31 @@ class ReturnService
                         // Option 2: Return to New Inventory (Current Operational Stock)
                         $newBalance = $this->adjustStockBalance($businessId, $outletId, $productId, $variantId, $qty);
 
-                        StockMovement::create([
+                        // Restore to original batch if identifiable (Rule 9)
+                        $batchId = $item['batch_id'] ?? null;
+                        if (! $batchId && ! empty($item['original_bill_item_id']) && ! empty($return->original_bill_id)) {
+                            $origMov = DB::table('stock_movements')
+                                ->where('reference_id', $return->original_bill_id)
+                                ->where(function ($q) use ($productId, $variantId) {
+                                    $q->where('product_id', $productId);
+                                    if ($variantId) {
+                                        $q->orWhere('variant_id', $variantId);
+                                    }
+                                })
+                                ->whereNotNull('batch_id')
+                                ->orderByDesc('created_at')
+                                ->first();
+                            if ($origMov) {
+                                $batchId = $origMov->batch_id;
+                            }
+                        }
+
+                        if ($batchId) {
+                            $stockSvc = new InventoryStockService;
+                            $stockSvc->restoreBatchStock($batchId, $qty);
+                        }
+
+                        $movData = [
                             'id' => (string) Str::uuid(),
                             'business_id' => $businessId,
                             'outlet_id' => $outletId,
@@ -541,6 +565,7 @@ class ReturnService
                                     'reason' => "Sales Return {$return->return_no} restocked",
                                     'productId' => $variantId ?? $productId,
                                     'variantId' => $variantId,
+                                    'batchId' => $batchId,
                                     'qtyBase' => (int) round($qty * 1000.0),
                                     'balanceAfter' => (int) $newBalance,
                                     'outletId' => $outletId,
@@ -550,7 +575,11 @@ class ReturnService
                                     'createdAt' => now()->toIso8601String(),
                                 ],
                             ],
-                        ]);
+                        ];
+                        if (\Illuminate\Support\Facades\Schema::hasColumn('stock_movements', 'batch_id') && $batchId) {
+                            $movData['batch_id'] = $batchId;
+                        }
+                        StockMovement::create($movData);
                     }
                 } else {
                     // Damaged/Expired or no restock: log as wastage without increasing sellable stock

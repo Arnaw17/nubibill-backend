@@ -724,9 +724,16 @@ class UnitConversionService
         }
 
         // 1. Variant-level conversion factor
-        if ($variantId && Schema::hasTable('central_product_variants')) {
-            $variant = DB::table('central_product_variants')->where('id', $variantId)->first();
+        if ($variantId) {
+            $variant = null;
+            if (Schema::hasTable('central_product_variants')) {
+                $variant = DB::table('central_product_variants')->where('id', $variantId)->first();
+            }
+            if (!$variant && Schema::hasTable('product_variants')) {
+                $variant = DB::table('product_variants')->where('id', $variantId)->first();
+            }
             if ($variant) {
+                // Direct purchase conversion
                 if ($variant->purchase_unit_id === $fromUnitId && $variant->base_unit_id === $toUnitId) {
                     $factor = (float)$variant->purchase_conversion_factor;
                     return [
@@ -739,6 +746,20 @@ class UnitConversionService
                         'method' => 'VARIANT_PURCHASE_FACTOR'
                     ];
                 }
+                // Inverse purchase conversion
+                if ($variant->base_unit_id === $fromUnitId && $variant->purchase_unit_id === $toUnitId && (float)$variant->purchase_conversion_factor > 0) {
+                    $factor = 1.0 / (float)$variant->purchase_conversion_factor;
+                    return [
+                        'success' => true,
+                        'from_unit_id' => $fromUnitId,
+                        'to_unit_id' => $toUnitId,
+                        'input_quantity' => $quantity,
+                        'converted_quantity' => $quantity * $factor,
+                        'conversion_factor' => $factor,
+                        'method' => 'VARIANT_PURCHASE_INVERSE_FACTOR'
+                    ];
+                }
+                // Direct sales conversion
                 if ($variant->default_sales_unit_id === $fromUnitId && $variant->base_unit_id === $toUnitId) {
                     $factor = (float)$variant->sales_conversion_factor;
                     return [
@@ -749,6 +770,19 @@ class UnitConversionService
                         'converted_quantity' => $quantity * $factor,
                         'conversion_factor' => $factor,
                         'method' => 'VARIANT_SALES_FACTOR'
+                    ];
+                }
+                // Inverse sales conversion
+                if ($variant->base_unit_id === $fromUnitId && $variant->default_sales_unit_id === $toUnitId && (float)$variant->sales_conversion_factor > 0) {
+                    $factor = 1.0 / (float)$variant->sales_conversion_factor;
+                    return [
+                        'success' => true,
+                        'from_unit_id' => $fromUnitId,
+                        'to_unit_id' => $toUnitId,
+                        'input_quantity' => $quantity,
+                        'converted_quantity' => $quantity * $factor,
+                        'conversion_factor' => $factor,
+                        'method' => 'VARIANT_SALES_INVERSE_FACTOR'
                     ];
                 }
             }
