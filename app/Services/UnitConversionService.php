@@ -776,6 +776,28 @@ class UnitConversionService
             }
         }
 
+        // 2b. Global matrix database conversion
+        if (Schema::hasTable('unit_conversions')) {
+            $gConv = DB::table('unit_conversions')
+                ->whereNull('product_id')
+                ->where('from_unit_id', $fromUnitId)
+                ->where('to_unit_id', $toUnitId)
+                ->where('status', 'ACTIVE')
+                ->first();
+            if ($gConv) {
+                $factor = (float)$gConv->conversion_factor;
+                return [
+                    'success' => true,
+                    'from_unit_id' => $fromUnitId,
+                    'to_unit_id' => $toUnitId,
+                    'input_quantity' => $quantity,
+                    'converted_quantity' => $gConv->operator === 'DIVIDE' ? ($quantity / $factor) : ($quantity * $factor),
+                    'conversion_factor' => $factor,
+                    'method' => 'DATABASE_RULE'
+                ];
+            }
+        }
+
         // 3. Global pair factor
         $factor = $this->defaultPairFactor($fromUnitId, $toUnitId);
         $keyAtoB = "{$fromUnitId}->{$toUnitId}";
