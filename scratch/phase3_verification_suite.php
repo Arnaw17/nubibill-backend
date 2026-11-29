@@ -164,16 +164,16 @@ $reqVar = new \Illuminate\Http\Request([
 $respVar = $syncController->runQuery($reqVar);
 $dataVar = json_decode($respVar->getContent(), true);
 
-$syncConvCount = count($dataConv['data'] ?? []);
-$syncTmplCount = count($dataTmpl['data'] ?? []);
-$syncVarCount = count($dataVar['data'] ?? []);
+$syncConvCount = count($dataConv);
+$syncTmplCount = count($dataTmpl);
+$syncVarCount = count($dataVar);
 
-echo "   Sync payload unit_conversions: $syncConvCount\n";
-echo "   Sync payload category_specification_templates: $syncTmplCount\n";
-echo "   Sync payload central_product_variants: $syncVarCount\n";
+echo "   Sync payload unit_conversions documents: $syncConvCount\n";
+echo "   Sync payload category_specification_templates documents: $syncTmplCount\n";
+echo "   Sync payload central_product_variants documents: $syncVarCount\n";
 
 if ($syncConvCount > 0 && $syncTmplCount > 0 && $syncVarCount > 0) {
-    echo "   [PASS] Offline sync architecture seamlessly synchronizes Phase 3 master data.\n";
+    echo "   [PASS] Offline sync architecture seamlessly synchronizes Phase 3 master data in Firestore JSON wire format.\n";
 } else {
     echo "   [FAIL] Offline sync payload missing Phase 3 collections!\n";
     $allPassed = false;
