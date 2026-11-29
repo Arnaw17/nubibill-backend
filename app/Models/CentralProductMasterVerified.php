@@ -45,6 +45,17 @@ class CentralProductMasterVerified extends FirestoreModel
         return $this->belongsTo(BusinessSubType::class, 'business_sub_type_id', 'id');
     }
 
+    public function baseUnit(): BelongsTo
+    {
+        return $this->belongsTo(Unit::class, 'base_unit_id', 'id');
+    }
+
+    public function variants(): \Illuminate\Database\Eloquent\Relations\HasMany
+    {
+        return $this->hasMany(CentralProductVariant::class, 'central_product_id', 'id')
+            ->orderBy('display_order', 'asc');
+    }
+
     public function scopeActive($query)
     {
         return $query->where('is_deleted', false)

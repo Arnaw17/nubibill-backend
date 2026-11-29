@@ -954,12 +954,15 @@ class SyncController extends Controller
             'salary_periods',
             'employee_salary_profiles',
             'units',
+            'unit_conversions',
             'product_categories',
             'product_subcategories',
+            'category_specification_templates',
             'brands',
             'product_attributes',
             'product_attribute_options',
             'subcategory_attribute_templates',
+            'central_product_variants',
         ];
 
         $changes = [];

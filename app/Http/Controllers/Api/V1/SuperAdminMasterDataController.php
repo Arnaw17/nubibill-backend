@@ -20,21 +20,28 @@ use App\Models\AuditLog;
 use App\Models\Brand;
 use App\Models\BusinessSubType;
 use App\Models\BusinessType;
+use App\Models\CategorySpecificationTemplate;
 use App\Models\CentralProductMasterVerified;
+use App\Models\CentralProductVariant;
 use App\Models\ProductCategory;
 use App\Models\ProductSubcategory;
+use App\Models\Unit;
+use App\Models\UnitConversion;
 use App\Services\MasterDataAuditService;
 use App\Services\MasterDataDependencyService;
+use App\Services\UnitConversionService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Str;
 
 class SuperAdminMasterDataController extends Controller
 {
     public function __construct(
         protected MasterDataAuditService $auditService,
-        protected MasterDataDependencyService $dependencyService
+        protected MasterDataDependencyService $dependencyService,
+        protected UnitConversionService $unitConversionService
     ) {}
 
     // =========================================================================
@@ -80,6 +87,11 @@ class SuperAdminMasterDataController extends Controller
         $inactiveProducts = $totalProducts - $activeProducts;
         $archivedProducts = CentralProductMasterVerified::where('is_deleted', true)->count();
 
+        $totalUnits = Unit::where('is_deleted', false)->count();
+        $totalUnitConversions = Schema::hasTable('unit_conversions') ? DB::table('unit_conversions')->where('status', 'ACTIVE')->count() : 0;
+        $totalTemplates = Schema::hasTable('category_specification_templates') ? DB::table('category_specification_templates')->where('status', 'ACTIVE')->count() : 0;
+        $totalVariants = Schema::hasTable('central_product_variants') ? DB::table('central_product_variants')->where('status', 'ACTIVE')->count() : 0;
+
         // Recent audit logs
         $recentChanges = AuditLog::orderByDesc('created_at')->limit(15)->get();
 
@@ -115,6 +127,26 @@ class SuperAdminMasterDataController extends Controller
                     'active' => $activeProducts,
                     'inactive' => $inactiveProducts,
                     'archived' => $archivedProducts,
+                ],
+                'units' => [
+                    'total' => $totalUnits,
+                    'active' => $totalUnits,
+                    'inactive' => 0,
+                ],
+                'unitConversions' => [
+                    'total' => $totalUnitConversions,
+                    'active' => $totalUnitConversions,
+                    'inactive' => 0,
+                ],
+                'specificationTemplates' => [
+                    'total' => $totalTemplates,
+                    'active' => $totalTemplates,
+                    'inactive' => 0,
+                ],
+                'variants' => [
+                    'total' => $totalVariants,
+                    'active' => $totalVariants,
+                    'inactive' => 0,
                 ],
             ],
             'recentChanges' => $recentChanges,
@@ -1106,8 +1138,17 @@ class SuperAdminMasterDataController extends Controller
 
     public function showCentralProduct(string $id): JsonResponse
     {
-        $product = CentralProductMasterVerified::with(['brand', 'category', 'subcategory', 'businessType', 'businessSubType'])
-            ->findOrFail($id);
+        $product = CentralProductMasterVerified::with([
+            'brand',
+            'category.specificationTemplates',
+            'subcategory',
+            'businessType',
+            'businessSubType',
+            'baseUnit',
+            'variants.baseUnit',
+            'variants.purchaseUnit',
+            'variants.salesUnit'
+        ])->findOrFail($id);
 
         return ApiResponse::success($product, 'Central product details retrieved successfully.');
     }
@@ -1443,5 +1484,516 @@ class SuperAdminMasterDataController extends Controller
         $logs = $query->paginate($perPage);
 
         return ApiResponse::success($logs, 'Audit logs retrieved successfully.');
+    }
+
+    // =========================================================================
+    // 8. UNITS & MEASUREMENT CONVERSIONS
+    // =========================================================================
+
+    public function units(Request $request): JsonResponse
+    {
+        $query = Unit::where('is_deleted', false);
+
+        if ($dimension = $request->input('dimension')) {
+            $query->where('measurement_dimension', strtoupper($dimension));
+        }
+
+        if ($search = $request->input('search')) {
+            $term = strtolower(trim($search));
+            $query->where(function ($q) use ($term) {
+                $q->where('name', 'like', "%{$term}%")
+                    ->orWhere('symbol', 'like', "%{$term}%")
+                    ->orWhere('code', 'like', "%{$term}%")
+                    ->orWhere('id', 'like', "%{$term}%");
+            });
+        }
+
+        $units = $query->orderBy('measurement_dimension')->orderBy('name')->get();
+
+        return ApiResponse::success($units, 'Units retrieved successfully.');
+    }
+
+    public function unitConversions(Request $request): JsonResponse
+    {
+        $query = UnitConversion::with(['fromUnit', 'toUnit', 'product', 'businessType']);
+
+        if ($from = $request->input('from_unit_id')) {
+            $query->where('from_unit_id', $from);
+        }
+        if ($to = $request->input('to_unit_id')) {
+            $query->where('to_unit_id', $to);
+        }
+        if ($prodId = $request->input('product_id')) {
+            $query->where('product_id', $prodId);
+        }
+        if ($btId = $request->input('business_type_id')) {
+            $query->where('business_type_id', $btId);
+        }
+
+        $conversions = $query->orderBy('created_at', 'desc')->get();
+
+        return ApiResponse::success($conversions, 'Unit conversions retrieved successfully.');
+    }
+
+    public function storeUnitConversion(Request $request): JsonResponse
+    {
+        $validated = $request->validate([
+            'from_unit_id' => 'required|string|exists:units,id',
+            'to_unit_id' => 'required|string|exists:units,id',
+            'operator' => 'required|in:MULTIPLY,DIVIDE',
+            'conversion_factor' => 'required|numeric|min:0.000001',
+            'product_id' => 'nullable|string|exists:central_product_master_verified,id',
+            'business_type_id' => 'nullable|string|exists:business_types,id',
+            'description' => 'nullable|string|max:255',
+            'status' => 'nullable|in:ACTIVE,INACTIVE'
+        ]);
+
+        $id = 'UC_' . Str::upper(Str::random(12));
+        $conversion = UnitConversion::create([
+            'id' => $id,
+            'from_unit_id' => $validated['from_unit_id'],
+            'to_unit_id' => $validated['to_unit_id'],
+            'operator' => $validated['operator'],
+            'conversion_factor' => $validated['conversion_factor'],
+            'product_id' => $validated['product_id'] ?? null,
+            'business_type_id' => $validated['business_type_id'] ?? null,
+            'description' => $validated['description'] ?? null,
+            'status' => $validated['status'] ?? 'ACTIVE'
+        ]);
+
+        $this->auditService->log(
+            superAdminId: $request->user()?->id ?? 'SYSTEM',
+            action: 'CREATE',
+            module: 'unit_conversions',
+            recordId: $id,
+            oldValues: null,
+            newValues: $conversion->toArray()
+        );
+
+        return ApiResponse::created($conversion->load(['fromUnit', 'toUnit']), 'Unit conversion created successfully.');
+    }
+
+    public function updateUnitConversion(string $id, Request $request): JsonResponse
+    {
+        $conversion = UnitConversion::findOrFail($id);
+        $old = $conversion->toArray();
+
+        $validated = $request->validate([
+            'from_unit_id' => 'sometimes|required|string|exists:units,id',
+            'to_unit_id' => 'sometimes|required|string|exists:units,id',
+            'operator' => 'sometimes|required|in:MULTIPLY,DIVIDE',
+            'conversion_factor' => 'sometimes|required|numeric|min:0.000001',
+            'product_id' => 'nullable|string|exists:central_product_master_verified,id',
+            'business_type_id' => 'nullable|string|exists:business_types,id',
+            'description' => 'nullable|string|max:255',
+            'status' => 'nullable|in:ACTIVE,INACTIVE'
+        ]);
+
+        $conversion->update($validated);
+
+        $this->auditService->log(
+            superAdminId: $request->user()?->id ?? 'SYSTEM',
+            action: 'UPDATE',
+            module: 'unit_conversions',
+            recordId: $id,
+            oldValues: $old,
+            newValues: $conversion->fresh()->toArray()
+        );
+
+        return ApiResponse::success($conversion->fresh()->load(['fromUnit', 'toUnit']), 'Unit conversion updated successfully.');
+    }
+
+    public function destroyUnitConversion(string $id): JsonResponse
+    {
+        $conversion = UnitConversion::findOrFail($id);
+        $old = $conversion->toArray();
+        $conversion->delete();
+
+        $this->auditService->log(
+            superAdminId: request()->user()?->id ?? 'SYSTEM',
+            action: 'DELETE',
+            module: 'unit_conversions',
+            recordId: $id,
+            oldValues: $old,
+            newValues: null
+        );
+
+        return ApiResponse::success(null, 'Unit conversion deleted successfully.');
+    }
+
+    public function convertUnit(Request $request): JsonResponse
+    {
+        $validated = $request->validate([
+            'from_unit_id' => 'required|string|exists:units,id',
+            'to_unit_id' => 'required|string|exists:units,id',
+            'quantity' => 'required|numeric',
+            'product_id' => 'nullable|string',
+            'variant_id' => 'nullable|string'
+        ]);
+
+        $result = $this->unitConversionService->convert(
+            fromUnitId: $validated['from_unit_id'],
+            toUnitId: $validated['to_unit_id'],
+            quantity: (float)$validated['quantity'],
+            productId: $validated['product_id'] ?? null,
+            variantId: $validated['variant_id'] ?? null
+        );
+
+        if (!$result['success']) {
+            return ApiResponse::error($result['error'] ?? 'Conversion failed.', 422);
+        }
+
+        return ApiResponse::success($result, 'Conversion calculated successfully.');
+    }
+
+    // =========================================================================
+    // 9. SPECIFICATION TEMPLATES
+    // =========================================================================
+
+    public function specificationTemplates(Request $request): JsonResponse
+    {
+        $query = CategorySpecificationTemplate::with(['category', 'businessType']);
+
+        if ($catId = $request->input('category_id')) {
+            $query->where('category_id', $catId);
+        }
+        if ($btId = $request->input('business_type_id')) {
+            $query->where('business_type_id', $btId);
+        }
+        if ($status = $request->input('status')) {
+            $query->where('status', strtoupper($status));
+        }
+
+        $templates = $query->orderBy('category_id')->orderBy('display_order')->get();
+
+        return ApiResponse::success($templates, 'Specification templates retrieved successfully.');
+    }
+
+    public function storeSpecificationTemplate(Request $request): JsonResponse
+    {
+        $validated = $request->validate([
+            'category_id' => 'required|string|exists:categories,id',
+            'business_type_id' => 'nullable|string|exists:business_types,id',
+            'field_key' => 'required|string|max:64',
+            'field_label' => 'required|string|max:128',
+            'field_type' => 'required|in:TEXT,NUMBER,SELECT,MULTISELECT,DIMENSION,BOOLEAN',
+            'options' => 'nullable|array',
+            'unit_dimension' => 'nullable|string|max:32',
+            'default_value' => 'nullable|string|max:255',
+            'is_required' => 'nullable|boolean',
+            'is_variant_defining' => 'nullable|boolean',
+            'display_order' => 'nullable|integer',
+            'status' => 'nullable|in:ACTIVE,INACTIVE'
+        ]);
+
+        $id = 'CST_' . Str::upper(Str::random(12));
+        $template = CategorySpecificationTemplate::create([
+            'id' => $id,
+            'category_id' => $validated['category_id'],
+            'business_type_id' => $validated['business_type_id'] ?? null,
+            'field_key' => Str::snake(trim($validated['field_key'])),
+            'field_label' => trim($validated['field_label']),
+            'field_type' => $validated['field_type'],
+            'options' => $validated['options'] ?? null,
+            'unit_dimension' => $validated['unit_dimension'] ?? null,
+            'default_value' => $validated['default_value'] ?? null,
+            'is_required' => $validated['is_required'] ?? false,
+            'is_variant_defining' => $validated['is_variant_defining'] ?? false,
+            'display_order' => $validated['display_order'] ?? 0,
+            'status' => $validated['status'] ?? 'ACTIVE'
+        ]);
+
+        $this->auditService->log(
+            superAdminId: $request->user()?->id ?? 'SYSTEM',
+            action: 'CREATE',
+            module: 'specification_templates',
+            recordId: $id,
+            oldValues: null,
+            newValues: $template->toArray()
+        );
+
+        return ApiResponse::created($template->load(['category', 'businessType']), 'Specification template created successfully.');
+    }
+
+    public function updateSpecificationTemplate(string $id, Request $request): JsonResponse
+    {
+        $template = CategorySpecificationTemplate::findOrFail($id);
+        $old = $template->toArray();
+
+        $validated = $request->validate([
+            'category_id' => 'sometimes|required|string|exists:categories,id',
+            'business_type_id' => 'nullable|string|exists:business_types,id',
+            'field_key' => 'sometimes|required|string|max:64',
+            'field_label' => 'sometimes|required|string|max:128',
+            'field_type' => 'sometimes|required|in:TEXT,NUMBER,SELECT,MULTISELECT,DIMENSION,BOOLEAN',
+            'options' => 'nullable|array',
+            'unit_dimension' => 'nullable|string|max:32',
+            'default_value' => 'nullable|string|max:255',
+            'is_required' => 'nullable|boolean',
+            'is_variant_defining' => 'nullable|boolean',
+            'display_order' => 'nullable|integer',
+            'status' => 'nullable|in:ACTIVE,INACTIVE'
+        ]);
+
+        if (isset($validated['field_key'])) {
+            $validated['field_key'] = Str::snake(trim($validated['field_key']));
+        }
+
+        $template->update($validated);
+
+        $this->auditService->log(
+            superAdminId: $request->user()?->id ?? 'SYSTEM',
+            action: 'UPDATE',
+            module: 'specification_templates',
+            recordId: $id,
+            oldValues: $old,
+            newValues: $template->fresh()->toArray()
+        );
+
+        return ApiResponse::success($template->fresh()->load(['category', 'businessType']), 'Specification template updated successfully.');
+    }
+
+    public function destroySpecificationTemplate(string $id): JsonResponse
+    {
+        $template = CategorySpecificationTemplate::findOrFail($id);
+        $old = $template->toArray();
+        $template->delete();
+
+        $this->auditService->log(
+            superAdminId: request()->user()?->id ?? 'SYSTEM',
+            action: 'DELETE',
+            module: 'specification_templates',
+            recordId: $id,
+            oldValues: $old,
+            newValues: null
+        );
+
+        return ApiResponse::success(null, 'Specification template deleted successfully.');
+    }
+
+    // =========================================================================
+    // 10. CENTRAL PRODUCT VARIANTS
+    // =========================================================================
+
+    public function productVariants(string $productId): JsonResponse
+    {
+        $product = CentralProductMasterVerified::findOrFail($productId);
+        $variants = CentralProductVariant::where('central_product_id', $productId)
+            ->with(['baseUnit', 'purchaseUnit', 'salesUnit'])
+            ->orderBy('display_order', 'asc')
+            ->get();
+
+        return ApiResponse::success($variants, 'Variants retrieved successfully.');
+    }
+
+    public function storeProductVariant(string $productId, Request $request): JsonResponse
+    {
+        $product = CentralProductMasterVerified::findOrFail($productId);
+
+        $validated = $request->validate([
+            'variant_name' => 'required|string|max:255',
+            'sku' => 'nullable|string|max:128',
+            'barcode' => 'nullable|string|max:64',
+            'pack_size' => 'nullable|string|max:64',
+            'base_unit_id' => 'required|string|exists:units,id',
+            'purchase_unit_id' => 'nullable|string|exists:units,id',
+            'purchase_conversion_factor' => 'nullable|numeric|min:0.000001',
+            'default_sales_unit_id' => 'nullable|string|exists:units,id',
+            'sales_conversion_factor' => 'nullable|numeric|min:0.000001',
+            'attribute_values' => 'nullable|array',
+            'mrp_paise' => 'nullable|integer|min:0',
+            'selling_price_paise' => 'nullable|integer|min:0',
+            'purchase_rate_paise' => 'nullable|integer|min:0',
+            'hsn_code' => 'nullable|string|max:32',
+            'gst_rate' => 'nullable|numeric|min:0|max:100',
+            'is_default' => 'nullable|boolean',
+            'display_order' => 'nullable|integer',
+            'status' => 'nullable|in:ACTIVE,INACTIVE,ARCHIVED'
+        ]);
+
+        $variantId = 'VAR_' . Str::upper(Str::random(12));
+
+        $variant = DB::transaction(function () use ($productId, $variantId, $validated, $product, $request) {
+            if (!empty($validated['is_default'])) {
+                CentralProductVariant::where('central_product_id', $productId)->update(['is_default' => false]);
+            }
+
+            $created = CentralProductVariant::create([
+                'id' => $variantId,
+                'central_product_id' => $productId,
+                'variant_name' => $validated['variant_name'],
+                'sku' => $validated['sku'] ?? null,
+                'barcode' => $validated['barcode'] ?? null,
+                'pack_size' => $validated['pack_size'] ?? null,
+                'base_unit_id' => $validated['base_unit_id'],
+                'purchase_unit_id' => $validated['purchase_unit_id'] ?? $validated['base_unit_id'],
+                'purchase_conversion_factor' => $validated['purchase_conversion_factor'] ?? 1.0,
+                'default_sales_unit_id' => $validated['default_sales_unit_id'] ?? $validated['base_unit_id'],
+                'sales_conversion_factor' => $validated['sales_conversion_factor'] ?? 1.0,
+                'attribute_values' => $validated['attribute_values'] ?? null,
+                'mrp_paise' => $validated['mrp_paise'] ?? null,
+                'selling_price_paise' => $validated['selling_price_paise'] ?? null,
+                'purchase_rate_paise' => $validated['purchase_rate_paise'] ?? null,
+                'hsn_code' => $validated['hsn_code'] ?? $product->hsn_code,
+                'gst_rate' => $validated['gst_rate'] ?? $product->gst_rate,
+                'is_default' => $validated['is_default'] ?? false,
+                'display_order' => $validated['display_order'] ?? 0,
+                'status' => $validated['status'] ?? 'ACTIVE'
+            ]);
+
+            // Dual-write sync to parent payload->fields->variants
+            $allVariants = CentralProductVariant::where('central_product_id', $productId)
+                ->where('status', 'ACTIVE')
+                ->orderBy('display_order')
+                ->get()
+                ->map(fn($v) => [
+                    'variantId' => $v->id,
+                    'variantName' => $v->variant_name,
+                    'packSize' => $v->pack_size,
+                    'baseUnitId' => $v->base_unit_id,
+                    'conversionFactor' => (float)$v->sales_conversion_factor,
+                    'isDefault' => (bool)$v->is_default,
+                    'attributes' => $v->attribute_values ?? []
+                ])->toArray();
+
+            $payload = $product->payload ?: ['fields' => []];
+            $payload['fields']['variants'] = $allVariants;
+            if (!empty($validated['pack_size'])) {
+                $sizes = $product->pack_sizes ?: [];
+                if (!in_array($validated['pack_size'], $sizes)) {
+                    $sizes[] = $validated['pack_size'];
+                    $product->pack_sizes = $sizes;
+                    $payload['fields']['packSizes'] = $sizes;
+                }
+            }
+            $product->payload = $payload;
+            $product->save();
+
+            $this->auditService->log(
+                superAdminId: $request->user()?->id ?? 'SYSTEM',
+                action: 'CREATE',
+                module: 'central_product_variants',
+                recordId: $variantId,
+                oldValues: null,
+                newValues: $created->toArray()
+            );
+
+            return $created;
+        });
+
+        return ApiResponse::created($variant->load(['baseUnit', 'purchaseUnit', 'salesUnit']), 'Variant created successfully.');
+    }
+
+    public function updateProductVariant(string $productId, string $variantId, Request $request): JsonResponse
+    {
+        $product = CentralProductMasterVerified::findOrFail($productId);
+        $variant = CentralProductVariant::where('central_product_id', $productId)->where('id', $variantId)->firstOrFail();
+        $old = $variant->toArray();
+
+        $validated = $request->validate([
+            'variant_name' => 'sometimes|required|string|max:255',
+            'sku' => 'nullable|string|max:128',
+            'barcode' => 'nullable|string|max:64',
+            'pack_size' => 'nullable|string|max:64',
+            'base_unit_id' => 'sometimes|required|string|exists:units,id',
+            'purchase_unit_id' => 'nullable|string|exists:units,id',
+            'purchase_conversion_factor' => 'nullable|numeric|min:0.000001',
+            'default_sales_unit_id' => 'nullable|string|exists:units,id',
+            'sales_conversion_factor' => 'nullable|numeric|min:0.000001',
+            'attribute_values' => 'nullable|array',
+            'mrp_paise' => 'nullable|integer|min:0',
+            'selling_price_paise' => 'nullable|integer|min:0',
+            'purchase_rate_paise' => 'nullable|integer|min:0',
+            'hsn_code' => 'nullable|string|max:32',
+            'gst_rate' => 'nullable|numeric|min:0|max:100',
+            'is_default' => 'nullable|boolean',
+            'display_order' => 'nullable|integer',
+            'status' => 'nullable|in:ACTIVE,INACTIVE,ARCHIVED'
+        ]);
+
+        $updated = DB::transaction(function () use ($productId, $variant, $validated, $product, $old, $request) {
+            if (!empty($validated['is_default'])) {
+                CentralProductVariant::where('central_product_id', $productId)
+                    ->where('id', '!=', $variant->id)
+                    ->update(['is_default' => false]);
+            }
+
+            $variant->update($validated);
+
+            // Dual-write sync to parent payload
+            $allVariants = CentralProductVariant::where('central_product_id', $productId)
+                ->where('status', 'ACTIVE')
+                ->orderBy('display_order')
+                ->get()
+                ->map(fn($v) => [
+                    'variantId' => $v->id,
+                    'variantName' => $v->variant_name,
+                    'packSize' => $v->pack_size,
+                    'baseUnitId' => $v->base_unit_id,
+                    'conversionFactor' => (float)$v->sales_conversion_factor,
+                    'isDefault' => (bool)$v->is_default,
+                    'attributes' => $v->attribute_values ?? []
+                ])->toArray();
+
+            $payload = $product->payload ?: ['fields' => []];
+            $payload['fields']['variants'] = $allVariants;
+            $product->payload = $payload;
+            $product->save();
+
+            $this->auditService->log(
+                superAdminId: $request->user()?->id ?? 'SYSTEM',
+                action: 'UPDATE',
+                module: 'central_product_variants',
+                recordId: $variant->id,
+                oldValues: $old,
+                newValues: $variant->fresh()->toArray()
+            );
+
+            return $variant->fresh();
+        });
+
+        return ApiResponse::success($updated->load(['baseUnit', 'purchaseUnit', 'salesUnit']), 'Variant updated successfully.');
+    }
+
+    public function destroyProductVariant(string $productId, string $variantId): JsonResponse
+    {
+        $product = CentralProductMasterVerified::findOrFail($productId);
+        $variant = CentralProductVariant::where('central_product_id', $productId)->where('id', $variantId)->firstOrFail();
+        $old = $variant->toArray();
+
+        DB::transaction(function () use ($product, $variant, $old) {
+            $variant->delete();
+
+            // Update parent payload
+            $allVariants = CentralProductVariant::where('central_product_id', $product->id)
+                ->where('status', 'ACTIVE')
+                ->orderBy('display_order')
+                ->get()
+                ->map(fn($v) => [
+                    'variantId' => $v->id,
+                    'variantName' => $v->variant_name,
+                    'packSize' => $v->pack_size,
+                    'baseUnitId' => $v->base_unit_id,
+                    'conversionFactor' => (float)$v->sales_conversion_factor,
+                    'isDefault' => (bool)$v->is_default,
+                    'attributes' => $v->attribute_values ?? []
+                ])->toArray();
+
+            $payload = $product->payload ?: ['fields' => []];
+            $payload['fields']['variants'] = $allVariants;
+            $product->payload = $payload;
+            $product->save();
+
+            $this->auditService->log(
+                superAdminId: request()->user()?->id ?? 'SYSTEM',
+                action: 'DELETE',
+                module: 'central_product_variants',
+                recordId: $variant->id,
+                oldValues: $old,
+                newValues: null
+            );
+        });
+
+        return ApiResponse::success(null, 'Variant deleted successfully.');
     }
 }

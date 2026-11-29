@@ -601,6 +601,26 @@ Route::prefix('v1')->group(function () {
         Route::post('/products/{id}/archive', [SuperAdminMasterDataController::class, 'archiveCentralProduct']);
         Route::post('/products/{id}/restore', [SuperAdminMasterDataController::class, 'restoreCentralProduct']);
         Route::delete('/products/{id}', [SuperAdminMasterDataController::class, 'destroyCentralProduct']);
+
+        // Phase 3: Units & Conversions
+        Route::get('/units', [SuperAdminMasterDataController::class, 'units']);
+        Route::get('/unit-conversions', [SuperAdminMasterDataController::class, 'unitConversions']);
+        Route::post('/unit-conversions', [SuperAdminMasterDataController::class, 'storeUnitConversion']);
+        Route::put('/unit-conversions/{id}', [SuperAdminMasterDataController::class, 'updateUnitConversion']);
+        Route::delete('/unit-conversions/{id}', [SuperAdminMasterDataController::class, 'destroyUnitConversion']);
+        Route::post('/unit-conversions/convert', [SuperAdminMasterDataController::class, 'convertUnit']);
+
+        // Phase 3: Specification Templates
+        Route::get('/specification-templates', [SuperAdminMasterDataController::class, 'specificationTemplates']);
+        Route::post('/specification-templates', [SuperAdminMasterDataController::class, 'storeSpecificationTemplate']);
+        Route::put('/specification-templates/{id}', [SuperAdminMasterDataController::class, 'updateSpecificationTemplate']);
+        Route::delete('/specification-templates/{id}', [SuperAdminMasterDataController::class, 'destroySpecificationTemplate']);
+
+        // Phase 3: Central Product Variants
+        Route::get('/products/{productId}/variants', [SuperAdminMasterDataController::class, 'productVariants']);
+        Route::post('/products/{productId}/variants', [SuperAdminMasterDataController::class, 'storeProductVariant']);
+        Route::put('/products/{productId}/variants/{variantId}', [SuperAdminMasterDataController::class, 'updateProductVariant']);
+        Route::delete('/products/{productId}/variants/{variantId}', [SuperAdminMasterDataController::class, 'destroyProductVariant']);
     });
 });
 
@@ -648,4 +668,24 @@ Route::middleware(['auth:sanctum', 'active', 'admin'])->prefix('super-admin')->g
     Route::post('/products/{id}/archive', [SuperAdminMasterDataController::class, 'archiveCentralProduct']);
     Route::post('/products/{id}/restore', [SuperAdminMasterDataController::class, 'restoreCentralProduct']);
     Route::delete('/products/{id}', [SuperAdminMasterDataController::class, 'destroyCentralProduct']);
+
+    // Phase 3: Units & Conversions
+    Route::get('/units', [SuperAdminMasterDataController::class, 'units']);
+    Route::get('/unit-conversions', [SuperAdminMasterDataController::class, 'unitConversions']);
+    Route::post('/unit-conversions', [SuperAdminMasterDataController::class, 'storeUnitConversion']);
+    Route::put('/unit-conversions/{id}', [SuperAdminMasterDataController::class, 'updateUnitConversion']);
+    Route::delete('/unit-conversions/{id}', [SuperAdminMasterDataController::class, 'destroyUnitConversion']);
+    Route::post('/unit-conversions/convert', [SuperAdminMasterDataController::class, 'convertUnit']);
+
+    // Phase 3: Specification Templates
+    Route::get('/specification-templates', [SuperAdminMasterDataController::class, 'specificationTemplates']);
+    Route::post('/specification-templates', [SuperAdminMasterDataController::class, 'storeSpecificationTemplate']);
+    Route::put('/specification-templates/{id}', [SuperAdminMasterDataController::class, 'updateSpecificationTemplate']);
+    Route::delete('/specification-templates/{id}', [SuperAdminMasterDataController::class, 'destroySpecificationTemplate']);
+
+    // Phase 3: Central Product Variants
+    Route::get('/products/{productId}/variants', [SuperAdminMasterDataController::class, 'productVariants']);
+    Route::post('/products/{productId}/variants', [SuperAdminMasterDataController::class, 'storeProductVariant']);
+    Route::put('/products/{productId}/variants/{variantId}', [SuperAdminMasterDataController::class, 'updateProductVariant']);
+    Route::delete('/products/{productId}/variants/{variantId}', [SuperAdminMasterDataController::class, 'destroyProductVariant']);
 });

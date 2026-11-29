@@ -38,6 +38,12 @@ class ProductCategory extends FirestoreModel
         return $this->hasMany(ProductSubcategory::class, 'category_id', 'id');
     }
 
+    public function specificationTemplates(): HasMany
+    {
+        return $this->hasMany(CategorySpecificationTemplate::class, 'category_id', 'id')
+            ->orderBy('display_order', 'asc');
+    }
+
     /**
      * Business types associated with this category.
      */
