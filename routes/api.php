@@ -54,7 +54,8 @@ Route::prefix('v1')->group(function () {
     });
     Route::get('/business-types', [BusinessTypeController::class, 'types']);
     Route::get('/business-sub-types', [BusinessTypeController::class, 'subTypes']);
-    Route::get('/product-masters', [ProductController::class, 'masters']);
+    Route::get('/product-masters', [ProductController::class, 'masters'])
+        ->middleware(['auth:sanctum', 'active']);
     Route::post('/product-masters', [ProductController::class, 'storeMaster'])
         ->middleware(['auth:sanctum', 'active', 'permission:product.create,products.create']);
 
@@ -81,7 +82,7 @@ Route::prefix('v1')->group(function () {
     Route::get('/products/central/search', [ProductController::class, 'searchCentral']);
 
     // SQLite Outbox / Document Synchronization to Central MySQL
-    Route::withoutMiddleware(['throttle:api'])->group(function () {
+    Route::withoutMiddleware(['throttle:api'])->middleware(['auth:sanctum', 'active'])->group(function () {
         Route::post('/sync/documents:commit', [SyncController::class, 'commit']);
         Route::post('/sync/commit', [SyncController::class, 'commit']);
         Route::get('/sync/documents/{collection}/{id}', [SyncController::class, 'getDocument']);

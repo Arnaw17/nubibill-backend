@@ -90,6 +90,7 @@ class BusinessController extends Controller
         $businessName = trim($request->getBusinessName());
         $normalizedName = strtolower(preg_replace('/\s+/', ' ', $businessName));
         $businessTypeId = trim($request->getBusinessTypeId());
+        $businessSubTypeId = $request->getBusinessSubTypeId();
         $email = strtolower(trim((string) $request->email));
         $phone = trim((string) $request->phone);
         $address = trim((string) $request->address);
@@ -237,7 +238,8 @@ class BusinessController extends Controller
             $ownerUid,
             $normalizedName,
             $businessFields,
-            $nowDb
+            $nowDb,
+            $businessSubTypeId
         ) {
             // Save Business
             DB::table('businesses')->insert([
@@ -245,6 +247,7 @@ class BusinessController extends Controller
                 'document_path' => "businesses/$businessId",
                 'business_id' => $businessId,
                 'outlet_id' => null,
+                'business_sub_type_id' => $businessSubTypeId,
                 'status' => 'active',
                 'is_deleted' => 0,
                 'created_at' => $nowDb,

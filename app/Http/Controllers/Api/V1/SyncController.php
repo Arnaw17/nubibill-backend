@@ -3,8 +3,11 @@
 namespace App\Http\Controllers\Api\V1;
 
 use App\Http\Controllers\Controller;
+use App\Models\User;
 use App\Services\InvoiceCreationService;
 use Carbon\Carbon;
+use Illuminate\Auth\Access\AuthorizationException;
+use Illuminate\Database\Query\Builder;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Cache;
@@ -15,6 +18,30 @@ use Illuminate\Validation\ValidationException;
 
 class SyncController extends Controller
 {
+    /** Catalogue collections whose relational sync columns are authoritative. */
+    private const CATALOGUE_SYNC_COLLECTIONS = [
+        'product_catalogue_releases',
+        'product_categories',
+        'product_subcategories',
+        'brands',
+        'product_attributes',
+        'product_attribute_options',
+        'subcategory_attribute_templates',
+        'units',
+        'hsn_codes',
+        'pack_sizes',
+    ];
+
+    /** Collections whose records are global when the schema has no scope columns. */
+    private const GLOBAL_SYNC_COLLECTIONS = [
+        'app_config',
+        'business_types',
+        'business_sub_types',
+        'business_subtype_masters',
+        'permissions',
+        'roles',
+    ];
+
     /**
      * Decode Firestore typed field values into native PHP values.
      */
@@ -155,6 +182,10 @@ class SyncController extends Controller
                     $id = $parsed['id'];
 
                     if ($collection && $id && Schema::hasTable($collection)) {
+                        $existing = DB::table($collection)->where('id', $id)->first();
+                        if ($existing) {
+                            $this->authorizeSyncWrite($request, $collection, $id, [], $existing);
+                        }
                         $deleteUpdate = [
                             'updated_at' => $now,
                         ];
@@ -185,6 +216,7 @@ class SyncController extends Controller
                         $docPath = "$collection/$id";
 
                         $existing = DB::table($collection)->where('id', $id)->first();
+                        $this->authorizeSyncWrite($request, $collection, $id, $decoded, $existing);
                         $existingPayload = $existing ? (json_decode($existing->payload, true) ?: []) : [];
                         $existingDecoded = self::decodeFields($existingPayload['fields'] ?? []);
                         $mergedFields = array_merge($existingDecoded, $decoded);
@@ -238,6 +270,16 @@ class SyncController extends Controller
                     'details' => $e->errors(),
                 ],
             ], 422);
+        } catch (AuthorizationException $e) {
+            DB::rollBack();
+
+            return response()->json([
+                'error' => [
+                    'code' => 403,
+                    'message' => 'This sync write is not authorized for the requested scope.',
+                    'status' => 'PERMISSION_DENIED',
+                ],
+            ], 403);
         } catch (\Exception $e) {
             DB::rollBack();
 
@@ -555,7 +597,7 @@ class SyncController extends Controller
     /**
      * Fetch a single document by collection and ID from MySQL in Firestore wire format.
      */
-    public function getDocument(string $collection, string $id): JsonResponse
+    public function getDocument(Request $request, string $collection, string $id): JsonResponse
     {
         $id = urldecode($id);
         $table = $this->resolveTable($collection);
@@ -585,6 +627,8 @@ class SyncController extends Controller
             ], 404);
         }
 
+        $this->authorizeSyncRead($request, $table, $collection, $row);
+
         $payload = json_decode($row->payload ?? '', true) ?: [];
         $rawFields = $payload['fields'] ?? [];
 
@@ -596,6 +640,9 @@ class SyncController extends Controller
             }
         } else {
             $rawFields = self::formatFirestoreFields($rawFields);
+        }
+        if (in_array($collection, self::CATALOGUE_SYNC_COLLECTIONS, true)) {
+            $rawFields = $this->mergeCatalogueRelationalFields($table, $row, $rawFields);
         }
 
         $createTime = $row->created_at ? Carbon::parse($row->created_at)->toIso8601String() : now()->toIso8601String();
@@ -620,6 +667,7 @@ class SyncController extends Controller
         $table = $this->resolveTable($collection);
 
         if (! $table && $collection === 'system_error_analytics') {
+            $this->authorizeSyncWrite($request, $collection, (string) ($id ?? $decoded['id'] ?? ''), $decoded, null);
             try {
                 if (! Schema::hasTable('system_error_analytics')) {
                     Schema::create('system_error_analytics', function ($tableBlueprint) {
@@ -671,6 +719,7 @@ class SyncController extends Controller
         ];
 
         $existing = DB::table($table)->where('id', $id)->first();
+        $this->authorizeSyncWrite($request, $table, $id, $decoded, $existing);
         $row = $this->mapRowColumns($table, $id, $docPath, $decoded, $payload, $existing, $now);
 
         if ($existing) {
@@ -710,8 +759,21 @@ class SyncController extends Controller
         }
 
         $query = DB::table($table);
-        if (Schema::hasColumn($table, 'is_deleted')) {
+        $catalogueSync = in_array($from, self::CATALOGUE_SYNC_COLLECTIONS, true);
+        if (Schema::hasColumn($table, 'is_deleted') && ! $catalogueSync) {
             $query->where('is_deleted', 0);
+        }
+        $this->applyBusinessQueryScope($request, $query, $table, (string) $from, $structured);
+
+        // Keep every page in a sync read pinned to the caller's server read
+        // time. Changes after this boundary are picked up by the next cursor.
+        if (is_string($requestedReadTime) && $requestedReadTime !== '' && Schema::hasColumn($table, 'updated_at')) {
+            try {
+                $query->where('updated_at', '<=', Carbon::parse($requestedReadTime));
+            } catch (\Throwable) {
+                // Older clients may send a non-ISO readTime; retain their
+                // existing query behavior rather than rejecting the request.
+            }
         }
 
         // Apply filters
@@ -730,8 +792,20 @@ class SyncController extends Controller
 
             foreach ($filters as $filter) {
                 $fieldPath = $filter['field']['fieldPath'] ?? '';
+                if (! is_string($fieldPath) || ! preg_match('/^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*$/', $fieldPath)) {
+                    throw ValidationException::withMessages([
+                        'structuredQuery.where' => 'The requested field path is invalid.',
+                    ]);
+                }
                 $op = $filter['op'] ?? 'EQUAL';
                 $val = self::decodeValue($filter['value'] ?? null);
+                if (in_array($fieldPath, ['updatedAt', 'createdAt'], true) && is_string($val)) {
+                    try {
+                        $val = Carbon::parse($val);
+                    } catch (\Throwable) {
+                        // Leave malformed legacy values unchanged.
+                    }
+                }
 
                 // Map field to column
                 $col = null;
@@ -907,6 +981,9 @@ class SyncController extends Controller
             } else {
                 $rawFields = self::formatFirestoreFields($rawFields);
             }
+            if ($catalogueSync) {
+                $rawFields = $this->mergeCatalogueRelationalFields($table, $row, $rawFields);
+            }
             $updateTime = $row->updated_at ? Carbon::parse($row->updated_at)->toIso8601String() : $now;
             $createTime = $row->created_at ? Carbon::parse($row->created_at)->toIso8601String() : $now;
 
@@ -935,6 +1012,18 @@ class SyncController extends Controller
         $businessId = $request->input('business_id') ?: $request->input('businessId');
         $outletId = $request->input('outlet_id') ?: $request->input('outletId');
         $tenantId = $request->input('tenant_id') ?: $request->input('tenantId');
+        $user = $this->authenticatedUser($request);
+        if (! $user->isAdmin() && (! is_string($businessId) || $businessId === '')) {
+            throw ValidationException::withMessages([
+                'business_id' => 'Select an authorized business before synchronizing business data.',
+            ]);
+        }
+        if ($businessId) {
+            $this->assertBusinessAccess($user, (string) $businessId);
+        }
+        if ($outletId) {
+            $this->assertOutletAccess($user, (string) $outletId, $businessId ? (string) $businessId : null);
+        }
         $now = now()->toIso8601String();
 
         $operationalCollections = [
@@ -1001,6 +1090,7 @@ class SyncController extends Controller
 
         $changes = [];
         $deleted = [];
+        $tombstones = [];
 
         foreach ($operationalCollections as $collection) {
             $table = $this->resolveTable($collection);
@@ -1009,14 +1099,18 @@ class SyncController extends Controller
             }
 
             $query = DB::table($table);
-
-            // Scope by business_id if present
-            if ($businessId && $this->columnExists($table, 'business_id')) {
-                $query->where('business_id', $businessId);
-            } elseif ($businessId && $collection === 'businesses' && $this->columnExists($table, 'id')) {
-                $query->where('id', $businessId);
-            } elseif ($businessId && $collection === 'outlets' && $this->columnExists($table, 'business_id')) {
-                $query->where('business_id', $businessId);
+            $this->applyBusinessQueryScope(
+                $request,
+                $query,
+                $table,
+                $collection,
+                [],
+                $businessId ? (string) $businessId : null,
+            );
+            if ($outletId && $this->columnExists($table, 'outlet_id')) {
+                $query->where(function (Builder $outletScope) use ($outletId): void {
+                    $outletScope->whereNull('outlet_id')->orWhere('outlet_id', $outletId);
+                });
             }
 
             if ($since) {
@@ -1056,6 +1150,25 @@ class SyncController extends Controller
 
                 if ($isDeleted) {
                     $deleted[$collection][] = $id;
+                    $payload = json_decode($row->payload ?? '', true) ?: [];
+                    $fields = self::decodeFields($payload['fields'] ?? []);
+                    $tombstones[$collection][] = [
+                        'collection' => $collection,
+                        'id' => $id,
+                        'businessId' => Schema::hasColumn($table, 'business_id')
+                            ? $row->business_id
+                            : ($fields['businessId'] ?? null),
+                        'outletId' => Schema::hasColumn($table, 'outlet_id')
+                            ? $row->outlet_id
+                            : ($fields['outletId'] ?? null),
+                        'scopeType' => Schema::hasColumn($table, 'scope_type')
+                            ? $row->scope_type
+                            : ($fields['scopeType'] ?? null),
+                        'catalogueId' => $fields['catalogueId'] ?? null,
+                        'deletedAt' => isset($row->updated_at)
+                            ? Carbon::parse($row->updated_at)->toIso8601String()
+                            : $now,
+                    ];
                     continue;
                 }
 
@@ -1069,6 +1182,9 @@ class SyncController extends Controller
                     }
                 } else {
                     $rawFields = self::formatFirestoreFields($rawFields);
+                }
+                if (in_array($collection, self::CATALOGUE_SYNC_COLLECTIONS, true)) {
+                    $rawFields = $this->mergeCatalogueRelationalFields($table, $row, $rawFields);
                 }
 
                 $updateTime = isset($row->updated_at) ? Carbon::parse($row->updated_at)->toIso8601String() : $now;
@@ -1087,7 +1203,409 @@ class SyncController extends Controller
             'serverTime' => $now,
             'changes' => (object) $changes,
             'deleted' => (object) $deleted,
+            'tombstones' => (object) $tombstones,
         ]);
+    }
+
+    private function authenticatedUser(Request $request): User
+    {
+        $user = $request->user();
+        if (! $user instanceof User) {
+            throw new AuthorizationException('Authentication is required for sync.');
+        }
+
+        return $user;
+    }
+
+    private function assertBusinessAccess(User $user, string $businessId): void
+    {
+        if ($businessId === '' || ! $user->canAccessBusiness($businessId) || ! Schema::hasTable('businesses')) {
+            throw new AuthorizationException('The requested business is not accessible.');
+        }
+        if (! Schema::hasColumn('businesses', 'id') && ! Schema::hasColumn('businesses', 'business_id')) {
+            throw new AuthorizationException('Business identity cannot be verified.');
+        }
+
+        $business = DB::table('businesses')->where(function (Builder $query) use ($businessId): void {
+            if (Schema::hasColumn('businesses', 'id')) {
+                $query->where('id', $businessId);
+            }
+            if (Schema::hasColumn('businesses', 'business_id')) {
+                $query->orWhere('business_id', $businessId);
+            }
+        });
+        if (Schema::hasColumn('businesses', 'is_deleted')) {
+            $business->where('is_deleted', 0);
+        }
+
+        if (! $business->exists()) {
+            throw new AuthorizationException('The requested business does not exist or is inactive.');
+        }
+    }
+
+    private function assertOutletAccess(User $user, string $outletId, ?string $businessId): void
+    {
+        if (! Schema::hasTable('outlets')) {
+            throw new AuthorizationException('Outlet scope cannot be verified.');
+        }
+
+        if (! Schema::hasColumn('outlets', 'id') && ! Schema::hasColumn('outlets', 'outlet_id')) {
+            throw new AuthorizationException('Outlet identity cannot be verified.');
+        }
+
+        $outletQuery = DB::table('outlets')->where(function (Builder $query) use ($outletId): void {
+            if (Schema::hasColumn('outlets', 'id')) {
+                $query->where('id', $outletId);
+            }
+            if (Schema::hasColumn('outlets', 'outlet_id')) {
+                $query->orWhere('outlet_id', $outletId);
+            }
+        });
+        if (Schema::hasColumn('outlets', 'is_deleted')) {
+            $outletQuery->where('is_deleted', 0);
+        }
+        $outlet = $outletQuery->first();
+        if (! $outlet) {
+            throw new AuthorizationException('The requested outlet does not exist.');
+        }
+
+        $payloadFields = $this->payloadFields($outlet);
+        $outletBusinessId = $outlet->business_id ?? $payloadFields['businessId'] ?? null;
+        if (! is_string($outletBusinessId) || $outletBusinessId === '') {
+            throw new AuthorizationException('Outlet business scope cannot be verified.');
+        }
+        $this->assertBusinessAccess($user, $outletBusinessId);
+
+        if ($businessId !== null && $outletBusinessId !== $businessId) {
+            throw new AuthorizationException('The requested outlet is not part of the requested business.');
+        }
+    }
+
+    private function authorizeSyncRead(Request $request, string $table, string $collection, object $row): void
+    {
+        $user = $this->authenticatedUser($request);
+        if ($table === 'users') {
+            if (! $user->isAdmin() && (string) $row->id !== (string) $user->id) {
+                throw new AuthorizationException('Users may only sync their own user record.');
+            }
+
+            return;
+        }
+
+        $fields = $this->payloadFields($row);
+        $businessId = $table === 'businesses'
+            ? (string) $row->id
+            : (string) ($row->business_id ?? $fields['businessId'] ?? '');
+        if ($businessId !== '') {
+            $this->assertBusinessAccess($user, $businessId);
+            return;
+        }
+
+        $scopeType = strtoupper((string) ($row->scope_type ?? $fields['scopeType'] ?? ''));
+        if ($scopeType === 'SYSTEM' || in_array($collection, self::GLOBAL_SYNC_COLLECTIONS, true)) {
+            return;
+        }
+
+        if ($user->isAdmin()) {
+            return;
+        }
+
+        throw new AuthorizationException('The sync record has no verifiable business or system scope.');
+    }
+
+    private function authorizeSyncWrite(
+        Request $request,
+        string $table,
+        string $id,
+        array $incomingFields,
+        ?object $existing,
+    ): void {
+        $user = $this->authenticatedUser($request);
+        if ($table === 'users') {
+            $targetUserId = (string) ($incomingFields['uid'] ?? $id);
+            if (! $user->isAdmin() && ($targetUserId !== (string) $user->id || $id !== (string) $user->id)) {
+                throw new AuthorizationException('Users may only sync their own user record.');
+            }
+            if (! $user->isAdmin()) {
+                foreach (['role', 'status', 'isDeleted'] as $protectedField) {
+                    if (array_key_exists($protectedField, $incomingFields)) {
+                        throw new AuthorizationException('User sync cannot change account access fields.');
+                    }
+                }
+                $incomingBusinessId = $incomingFields['businessId'] ?? null;
+                if ($incomingBusinessId !== null && (string) $incomingBusinessId !== (string) ($user->business_id ?? '')) {
+                    throw new AuthorizationException('User sync cannot change the authorized business.');
+                }
+            }
+
+            return;
+        }
+
+        if (in_array($table, self::GLOBAL_SYNC_COLLECTIONS, true) && ! $user->isAdmin()) {
+            throw new AuthorizationException('System-wide sync data is read-only for business users.');
+        }
+
+        $existingFields = $existing ? $this->payloadFields($existing) : [];
+        $existingBusinessId = $table === 'businesses'
+            ? (string) ($existing->id ?? '')
+            : (string) ($existing->business_id ?? $existingFields['businessId'] ?? '');
+        $incomingBusinessId = (string) ($incomingFields['businessId'] ?? '');
+        if ($existingBusinessId !== '' && $incomingBusinessId !== '' && $existingBusinessId !== $incomingBusinessId) {
+            throw new AuthorizationException('A sync write cannot transfer a record between businesses.');
+        }
+
+        $businessId = $incomingBusinessId !== '' ? $incomingBusinessId : $existingBusinessId;
+        $incomingScope = strtoupper((string) ($incomingFields['scopeType'] ?? ''));
+        $existingScope = strtoupper((string) ($existing->scope_type ?? $existingFields['scopeType'] ?? ''));
+
+        if ($existingBusinessId !== '' && $incomingScope === 'SYSTEM' && ! $user->isAdmin()) {
+            throw new AuthorizationException('Business records cannot be moved to system scope.');
+        }
+        if ($businessId !== '' && $existingBusinessId === '' && $existingScope === 'SYSTEM' && ! $user->isAdmin()) {
+            throw new AuthorizationException('System catalogue records cannot be moved into business scope.');
+        }
+        if ($businessId !== '' && $incomingScope === 'SYSTEM' && ! $user->isAdmin()) {
+            throw new AuthorizationException('Business users cannot write system-scoped records.');
+        }
+        if ($businessId !== '') {
+            $this->assertBusinessAccess($user, $businessId);
+            $outletId = $incomingFields['outletId'] ?? $existingFields['outletId'] ?? $existing->outlet_id ?? null;
+            if (is_string($outletId) && $outletId !== '') {
+                $this->assertOutletAccess($user, $outletId, $businessId);
+            }
+
+            return;
+        }
+
+        if ($incomingScope === 'SYSTEM' || $existingScope === 'SYSTEM' || in_array($table, self::GLOBAL_SYNC_COLLECTIONS, true)) {
+            if (! $user->isAdmin()) {
+                throw new AuthorizationException('System-wide sync data is read-only for business users.');
+            }
+
+            return;
+        }
+
+        if (! $user->isAdmin()) {
+            throw new AuthorizationException('Business scope is required for this sync write.');
+        }
+    }
+
+    /** @param array<string, mixed> $structured */
+    private function applyBusinessQueryScope(
+        Request $request,
+        Builder $query,
+        string $table,
+        string $collection,
+        array $structured,
+        ?string $businessId = null,
+    ): void {
+        $user = $this->authenticatedUser($request);
+        $requestedBusinessIds = $businessId !== null
+            ? [$businessId]
+            : $this->requestedBusinessIds($structured);
+        foreach ($requestedBusinessIds as $requestedBusinessId) {
+            $this->assertBusinessAccess($user, $requestedBusinessId);
+        }
+
+        if ($table === 'users') {
+            if (! $user->isAdmin()) {
+                $query->where('id', $user->id);
+            }
+
+            return;
+        }
+        if ($table === 'businesses') {
+            if (! $user->isAdmin()) {
+                $query->whereIn('id', $requestedBusinessIds ?: $user->accessibleBusinessIds());
+            }
+
+            return;
+        }
+        if ($user->isAdmin()) {
+            return;
+        }
+
+        $allowedBusinessIds = $requestedBusinessIds ?: $user->accessibleBusinessIds();
+        $hasBusinessId = Schema::hasColumn($table, 'business_id');
+        $hasScopeType = Schema::hasColumn($table, 'scope_type');
+        $hasPayload = Schema::hasColumn($table, 'payload');
+        if (! $hasBusinessId && ! $hasScopeType && ! $hasPayload) {
+            if (in_array($collection, self::GLOBAL_SYNC_COLLECTIONS, true)) {
+                return;
+            }
+
+            throw new AuthorizationException('The sync collection has no verifiable scope.');
+        }
+
+        $businessJson = $hasPayload ? $this->payloadValueExpression('businessId') : null;
+        $scopeJson = $hasPayload ? $this->payloadValueExpression('scopeType') : null;
+        $query->where(function (Builder $scope) use (
+            $hasBusinessId,
+            $hasScopeType,
+            $hasPayload,
+            $businessJson,
+            $scopeJson,
+            $allowedBusinessIds,
+            $collection,
+        ): void {
+            $hasClause = false;
+            if ($hasBusinessId && $allowedBusinessIds !== []) {
+                $scope->whereIn('business_id', $allowedBusinessIds);
+                $hasClause = true;
+                if ($hasPayload) {
+                    $scope->orWhere(function (Builder $payloadBusiness) use ($businessJson, $allowedBusinessIds): void {
+                        $payloadBusiness->whereNull('business_id')
+                            ->whereRaw("{$businessJson} IN (".implode(',', array_fill(0, count($allowedBusinessIds), '?')).')', $allowedBusinessIds);
+                    });
+                }
+            }
+            if (! $hasBusinessId && $hasPayload && $allowedBusinessIds !== []) {
+                $scope->orWhereRaw("{$businessJson} IN (".implode(',', array_fill(0, count($allowedBusinessIds), '?')).')', $allowedBusinessIds);
+                $hasClause = true;
+            }
+            if ($hasScopeType) {
+                $scope->orWhere(function (Builder $system) use ($hasBusinessId, $hasPayload, $businessJson): void {
+                    $system->where('scope_type', 'SYSTEM');
+                    if ($hasBusinessId) {
+                        $system->whereNull('business_id');
+                    }
+                    if ($hasPayload) {
+                        $system->where(function (Builder $payloadScope) use ($businessJson): void {
+                            $payloadScope->whereRaw("{$businessJson} IS NULL")
+                                ->orWhereRaw("{$businessJson} = ''");
+                        });
+                    }
+                });
+                $hasClause = true;
+            } elseif ($hasPayload && $scopeJson !== null) {
+                $scope->orWhere(function (Builder $system) use ($scopeJson, $businessJson): void {
+                    $system->whereRaw("{$scopeJson} = ?", ['SYSTEM'])
+                        ->where(function (Builder $payloadScope) use ($businessJson): void {
+                            $payloadScope->whereRaw("{$businessJson} IS NULL")
+                                ->orWhereRaw("{$businessJson} = ''");
+                        });
+                });
+                $hasClause = true;
+            }
+            if ($hasBusinessId && ! $hasScopeType && in_array($collection, self::GLOBAL_SYNC_COLLECTIONS, true)) {
+                $scope->orWhere(function (Builder $global) use ($hasPayload, $businessJson): void {
+                    $global->whereNull('business_id');
+                    if ($hasPayload) {
+                        $global->where(function (Builder $payloadScope) use ($businessJson): void {
+                            $payloadScope->whereRaw("{$businessJson} IS NULL")
+                                ->orWhereRaw("{$businessJson} = ''");
+                        });
+                    }
+                });
+                $hasClause = true;
+            }
+            if (! $hasClause && in_array($collection, self::GLOBAL_SYNC_COLLECTIONS, true)) {
+                if ($hasBusinessId) {
+                    $scope->whereNull('business_id');
+                } elseif (! $hasPayload && ! $hasScopeType) {
+                    $scope->whereRaw('1 = 1');
+                }
+            } elseif (! $hasClause) {
+                $scope->whereRaw('1 = 0');
+            }
+        });
+    }
+
+    /** @param array<string, mixed> $structured
+     *  @return list<string>
+     */
+    private function requestedBusinessIds(array $structured): array
+    {
+        $where = $structured['where'] ?? [];
+        $filters = [];
+        if (isset($where['fieldFilter'])) {
+            $filters[] = $where['fieldFilter'];
+        } elseif (isset($where['compositeFilter']['filters'])) {
+            foreach ($where['compositeFilter']['filters'] as $filter) {
+                if (isset($filter['fieldFilter'])) {
+                    $filters[] = $filter['fieldFilter'];
+                }
+            }
+        }
+
+        $ids = [];
+        foreach ($filters as $filter) {
+            $field = $filter['field']['fieldPath'] ?? '';
+            if (! in_array($field, ['businessId', 'business_id'], true)) {
+                continue;
+            }
+            $operator = strtoupper((string) ($filter['op'] ?? 'EQUAL'));
+            $value = self::decodeValue($filter['value'] ?? null);
+            if ($operator === 'EQUAL' && is_string($value) && $value !== '') {
+                $ids[] = $value;
+            } elseif ($operator === 'IN' && is_array($value)) {
+                foreach ($value as $candidate) {
+                    if (! is_string($candidate) || $candidate === '') {
+                        throw ValidationException::withMessages(['businessId' => 'Business filters must contain valid IDs.']);
+                    }
+                    $ids[] = $candidate;
+                }
+            } else {
+                throw ValidationException::withMessages(['businessId' => 'Business filters must use EQUAL or IN.']);
+            }
+        }
+
+        return array_values(array_unique($ids));
+    }
+
+    private function payloadFields(object $row): array
+    {
+        $payload = json_decode((string) ($row->payload ?? ''), true) ?: [];
+        return self::decodeFields($payload['fields'] ?? []);
+    }
+
+    private function mergeCatalogueRelationalFields(string $table, object $row, array $fields): array
+    {
+        foreach ([
+            'business_id' => 'businessId',
+            'outlet_id' => 'outletId',
+            'tenant_id' => 'tenantId',
+            'scope_type' => 'scopeType',
+            'category_id' => 'categoryId',
+            'business_type_id' => 'businessTypeId',
+            'business_sub_type_id' => 'businessSubTypeId',
+        ] as $column => $field) {
+            if (Schema::hasColumn($table, $column)) {
+                $fields[$field] = self::encodeValue($row->{$column} === '' ? null : $row->{$column});
+            }
+        }
+        if (isset($row->status)) {
+            $status = strtoupper((string) $row->status);
+            $isDeleted = (isset($row->is_deleted) && (bool) $row->is_deleted) || $status === 'DELETED';
+            $fields['status'] = self::encodeValue($status);
+            $fields['isActive'] = self::encodeValue($status === 'ACTIVE' && ! $isDeleted);
+        }
+        if (isset($row->is_deleted)) {
+            $isDeleted = (bool) $row->is_deleted || strtoupper((string) ($row->status ?? '')) === 'DELETED';
+            $fields['isDeleted'] = self::encodeValue($isDeleted);
+            if ($isDeleted && isset($row->updated_at)) {
+                $fields['deletedAt'] = [
+                    'timestampValue' => Carbon::parse($row->updated_at)->toIso8601String(),
+                ];
+            }
+        }
+        if (isset($row->updated_at)) {
+            $fields['updatedAt'] = [
+                'timestampValue' => Carbon::parse($row->updated_at)->toIso8601String(),
+            ];
+        }
+        if (isset($row->created_at)) {
+            $fields['createdAt'] = [
+                'timestampValue' => Carbon::parse($row->created_at)->toIso8601String(),
+            ];
+        }
+
+        return $fields;
+    }
+
+    private function payloadValueExpression(string $field): string
+    {
+        return "COALESCE(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.fields.{$field}.stringValue')), JSON_UNQUOTE(JSON_EXTRACT(payload, '$.fields.{$field}')))";
     }
 
     /**

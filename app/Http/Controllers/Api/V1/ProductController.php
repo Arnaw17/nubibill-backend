@@ -4,6 +4,8 @@ namespace App\Http\Controllers\Api\V1;
 
 use App\Http\Controllers\Controller;
 use App\Http\Responses\ApiResponse;
+use App\Services\BusinessCatalogueIdentifierCompatibility;
+use App\Services\ProductMasterContextResolver;
 use App\Services\UnitConversionService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -1917,40 +1919,96 @@ class ProductController extends Controller
      */
     public function masters(Request $request): JsonResponse
     {
-        $businessId = $request->query('business_id') ?? $request->query('businessId') ?? $request->header('X-Business-Id');
-
-        // Brands
-        $brandRows = DB::table('brands')
-            ->where('is_deleted', 0)
-            ->get();
-        $brands = [];
-        foreach ($brandRows as $bRow) {
-            $p = json_decode($bRow->payload, true) ?: [];
-            $f = $p['fields'] ?? [];
-            $bBusId = $f['businessId'] ?? $bRow->business_id;
-            if ($bBusId && $businessId && $bBusId !== $businessId) {
-                continue;
-            }
-            $brands[] = [
-                'id' => (string) ($f['brandId'] ?? $bRow->id),
-                'name' => (string) ($f['name'] ?? $bRow->id),
-                'status' => $f['status'] ?? 'ACTIVE',
-            ];
+        $context = app(ProductMasterContextResolver::class)->resolve($request);
+        if ($context instanceof JsonResponse) {
+            return $context;
         }
+
+        $businessId = $context['businessId'];
+        $businessTypeIds = app(BusinessCatalogueIdentifierCompatibility::class)
+            ->businessTypeIds($context['businessTypeId']);
 
         // Categories
         $catRows = DB::table('product_categories')
             ->where('is_deleted', 0)
             ->get();
         $categories = [];
+        $categoryTypeMappings = DB::table('business_type_category')->get(['category_id', 'business_type_id']);
+        $mappedCategoryIds = [];
+        $eligibleCategoryIds = [];
+        foreach ($categoryTypeMappings as $mapping) {
+            $categoryId = (string) $mapping->category_id;
+            $mappedCategoryIds[$categoryId] = true;
+            if (in_array((string) $mapping->business_type_id, $businessTypeIds, true)) {
+                $eligibleCategoryIds[$categoryId] = true;
+            }
+        }
+        $visibleCategoryIds = [];
         foreach ($catRows as $cRow) {
+            $categoryId = (string) $cRow->id;
+            $categoryBusinessId = (string) ($cRow->business_id ?? '');
+            if (
+                ($categoryBusinessId !== '' && $categoryBusinessId !== $businessId)
+                || (isset($mappedCategoryIds[$categoryId]) && ! isset($eligibleCategoryIds[$categoryId]))
+            ) {
+                continue;
+            }
+
+            $visibleCategoryIds[$categoryId] = true;
             $p = json_decode($cRow->payload, true) ?: [];
             $f = $p['fields'] ?? [];
             $categories[] = [
-                'id' => (string) ($f['categoryId'] ?? $cRow->id),
-                'name' => (string) ($f['name'] ?? $cRow->id),
+                'id' => $categoryId,
+                'name' => (string) ($cRow->name ?? $f['name'] ?? $categoryId),
                 'code' => $f['code'] ?? null,
                 'status' => $f['status'] ?? 'ACTIVE',
+            ];
+        }
+
+        // Brands
+        $brandTypeMappings = DB::table('brand_business_type')->get(['brand_id', 'business_type_id']);
+        $brandCategoryMappings = DB::table('brand_category')->get(['brand_id', 'category_id']);
+        $brandTypeIds = [];
+        $mappedBrandIds = [];
+        foreach ($brandTypeMappings as $mapping) {
+            $brandId = (string) $mapping->brand_id;
+            $mappedBrandIds[$brandId] = true;
+            if (in_array((string) $mapping->business_type_id, $businessTypeIds, true)) {
+                $brandTypeIds[$brandId] = true;
+            }
+        }
+        foreach ($brandCategoryMappings as $mapping) {
+            $mappedBrandIds[(string) $mapping->brand_id] = true;
+        }
+
+        $brandRows = DB::table('brands')
+            ->where('is_deleted', 0)
+            ->get();
+        $brands = [];
+        foreach ($brandRows as $brandRow) {
+            $brandBusinessId = (string) ($brandRow->business_id ?? '');
+            if ($brandBusinessId !== '' && $brandBusinessId !== $businessId) {
+                continue;
+            }
+
+            $brandId = (string) $brandRow->id;
+            $matchesCategory = false;
+            foreach ($brandCategoryMappings as $mapping) {
+                if ((string) $mapping->brand_id === $brandId && isset($visibleCategoryIds[(string) $mapping->category_id])) {
+                    $matchesCategory = true;
+                    break;
+                }
+            }
+            if (isset($mappedBrandIds[$brandId]) && ! isset($brandTypeIds[$brandId]) && ! $matchesCategory) {
+                continue;
+            }
+
+            $p = json_decode($brandRow->payload, true) ?: [];
+            $f = $p['fields'] ?? [];
+            $brands[] = [
+                'id' => $brandId,
+                'name' => (string) ($brandRow->name ?? $f['name'] ?? $brandId),
+                'status' => $brandRow->status ?? $f['status'] ?? 'ACTIVE',
             ];
         }
 
@@ -1960,12 +2018,17 @@ class ProductController extends Controller
             ->get();
         $subcategories = [];
         foreach ($subcatRows as $scRow) {
+            $categoryId = (string) ($scRow->category_id ?? '');
+            if ($categoryId === '' || ! isset($visibleCategoryIds[$categoryId])) {
+                continue;
+            }
+
             $p = json_decode($scRow->payload, true) ?: [];
             $f = $p['fields'] ?? [];
             $subcategories[] = [
-                'id' => (string) ($f['subcategoryId'] ?? $scRow->id),
-                'categoryId' => (string) ($f['categoryId'] ?? ''),
-                'name' => (string) ($f['name'] ?? $scRow->id),
+                'id' => (string) $scRow->id,
+                'categoryId' => $categoryId,
+                'name' => (string) ($scRow->name ?? $f['name'] ?? $scRow->id),
                 'status' => $f['status'] ?? 'ACTIVE',
             ];
         }
