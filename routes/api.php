@@ -32,6 +32,7 @@ use App\Http\Controllers\Api\V1\ComplaintController;
 use App\Http\Controllers\Api\V1\SuperAdminMasterDataController;
 use App\Http\Controllers\Api\V1\SuperAdminTermsController;
 use App\Http\Controllers\Api\V1\SuperUserController;
+use App\Http\Controllers\Api\V1\SuperUserDataTransferController;
 use App\Http\Controllers\Api\V1\SuperUserReleaseController;
 use App\Http\Controllers\Api\V1\SupplierController;
 use App\Http\Controllers\Api\V1\SupplierRefundController;
@@ -124,6 +125,8 @@ Route::prefix('v1')->group(function () {
         Route::post('/telemetry/screen', [TelemetryController::class, 'recordScreen']);
         Route::post('/telemetry/logout', [TelemetryController::class, 'logout']);
         Route::post('/telemetry/sync-diagnostic', [TelemetryController::class, 'uploadSyncDiagnostic']);
+        Route::post('/telemetry/local-sql-chunk', [TelemetryController::class, 'uploadLocalSqlChunk'])
+            ->withoutMiddleware(['throttle:api']);
 
         // Firebase Cloud Messaging (FCM) Device Token Registration
         Route::post('/fcm/token', [FcmTokenController::class, 'store']);
@@ -489,6 +492,18 @@ Route::prefix('v1')->group(function () {
             Route::post('/sync/sessions/{sessionId}/command', [SyncReplayController::class, 'sendCommand']);
             Route::get('/sync/sessions/{sessionId}/diagnostic', [SyncReplayController::class, 'getRemoteDiagnostic']);
             Route::get('/sync/sessions/{sessionId}/download', [SyncReplayController::class, 'downloadDiagnostic']);
+
+            // Batched Data Backup, Export, Online LocalSQL & Restore
+            Route::withoutMiddleware(['throttle:api'])->prefix('data-transfer')->group(function () {
+                Route::get('/users', [SuperUserDataTransferController::class, 'users']);
+                Route::get('/manifest', [SuperUserDataTransferController::class, 'manifest']);
+                Route::get('/export-chunk', [SuperUserDataTransferController::class, 'exportChunk']);
+                Route::post('/import-prepare', [SuperUserDataTransferController::class, 'importPrepare']);
+                Route::post('/import-chunk', [SuperUserDataTransferController::class, 'importChunk']);
+                Route::post('/sessions/{sessionId}/request-local-sql', [SuperUserDataTransferController::class, 'requestLocalSqlDump']);
+                Route::get('/local-sql/{jobId}/status', [SuperUserDataTransferController::class, 'localSqlStatus']);
+                Route::get('/local-sql/{jobId}/download', [SuperUserDataTransferController::class, 'downloadLocalSql']);
+            });
 
             // Super User Master Data Management Routes
             Route::prefix('master-data')->group(function () {
