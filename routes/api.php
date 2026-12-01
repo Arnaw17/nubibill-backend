@@ -30,6 +30,7 @@ use App\Http\Controllers\Api\V1\ServiceRecipeController;
 use App\Http\Controllers\Api\V1\StorageController;
 use App\Http\Controllers\Api\V1\ComplaintController;
 use App\Http\Controllers\Api\V1\SuperAdminMasterDataController;
+use App\Http\Controllers\Api\V1\SuperAdminTermsController;
 use App\Http\Controllers\Api\V1\SuperUserController;
 use App\Http\Controllers\Api\V1\SuperUserReleaseController;
 use App\Http\Controllers\Api\V1\SupplierController;
@@ -37,6 +38,7 @@ use App\Http\Controllers\Api\V1\SupplierRefundController;
 use App\Http\Controllers\Api\V1\SyncController;
 use App\Http\Controllers\Api\V1\SyncReplayController;
 use App\Http\Controllers\Api\V1\TelemetryController;
+use App\Http\Controllers\Api\V1\TermsController;
 use App\Http\Controllers\Api\V1\UserController;
 use Illuminate\Support\Facades\Route;
 
@@ -44,6 +46,7 @@ Route::prefix('v1')->group(function () {
     // Public Application Configuration & Metadata Routes
     Route::get('/app-config', [AppConfigController::class, 'show']);
     Route::get('/app-links', [AppConfigController::class, 'links']);
+    Route::get('/terms/current', [TermsController::class, 'current']);
 
     // Public OTA Update Check, Release Catalog & Package Download Routes
     Route::prefix('updates')->group(function () {
@@ -630,8 +633,19 @@ Route::prefix('v1')->group(function () {
         Route::post('/products/{productId}/variants', [SuperAdminMasterDataController::class, 'storeProductVariant']);
         Route::put('/products/{productId}/variants/{variantId}', [SuperAdminMasterDataController::class, 'updateProductVariant']);
         Route::delete('/products/{productId}/variants/{variantId}', [SuperAdminMasterDataController::class, 'destroyProductVariant']);
+
+        // Terms & Conditions Management
+        Route::get('/terms', [SuperAdminTermsController::class, 'index']);
+        Route::get('/terms/current', [SuperAdminTermsController::class, 'current']);
+        Route::get('/terms/history', [SuperAdminTermsController::class, 'history']);
+        Route::post('/terms', [SuperAdminTermsController::class, 'store']);
+        Route::put('/terms/{id}', [SuperAdminTermsController::class, 'update']);
+        Route::post('/terms/{id}/publish', [SuperAdminTermsController::class, 'publish']);
     });
 });
+
+// Public Terms & Conditions endpoint - /api/terms/current
+Route::get('/terms/current', [TermsController::class, 'current']);
 
 // Root Super Admin Routes - /api/super-admin/*
 Route::middleware(['auth:sanctum', 'active', 'admin'])->prefix('super-admin')->group(function () {
@@ -697,4 +711,12 @@ Route::middleware(['auth:sanctum', 'active', 'admin'])->prefix('super-admin')->g
     Route::post('/products/{productId}/variants', [SuperAdminMasterDataController::class, 'storeProductVariant']);
     Route::put('/products/{productId}/variants/{variantId}', [SuperAdminMasterDataController::class, 'updateProductVariant']);
     Route::delete('/products/{productId}/variants/{variantId}', [SuperAdminMasterDataController::class, 'destroyProductVariant']);
+
+    // Terms & Conditions Management
+    Route::get('/terms', [SuperAdminTermsController::class, 'index']);
+    Route::get('/terms/current', [SuperAdminTermsController::class, 'current']);
+    Route::get('/terms/history', [SuperAdminTermsController::class, 'history']);
+    Route::post('/terms', [SuperAdminTermsController::class, 'store']);
+    Route::put('/terms/{id}', [SuperAdminTermsController::class, 'update']);
+    Route::post('/terms/{id}/publish', [SuperAdminTermsController::class, 'publish']);
 });
