@@ -116,7 +116,7 @@ class CatalogueSyncTest extends TestCase
                 'fieldFilter' => [
                     'field' => ['fieldPath' => 'updatedAt'],
                     'op' => 'GREATER_THAN_OR_EQUAL',
-                    'value' => ['timestampValue' => '2026-11-30T09:30:00+00:00'],
+                    'value' => ['timestampValue' => '2026-11-30T09:30:00+05:30'],
                 ],
             ],
             'orderBy' => [
@@ -202,6 +202,33 @@ class CatalogueSyncTest extends TestCase
         $this->assertSame('CAT-BUS-1', basename($items->first()['document']['name']));
     }
 
+    public function test_utc_read_time_matches_app_timezone_updated_at_rows(): void
+    {
+        $this->insertCategory('CAT-IST', 'ACTIVE', false, '2026-11-30 12:55:59');
+
+        $request = Request::create('/sync/documents:runQuery', 'POST', [
+            'structuredQuery' => [
+                'from' => [['collectionId' => 'product_categories']],
+                'where' => [
+                    'fieldFilter' => [
+                        'field' => ['fieldPath' => 'scopeType'],
+                        'op' => 'EQUAL',
+                        'value' => ['stringValue' => 'SYSTEM'],
+                    ],
+                ],
+                'orderBy' => [['field' => ['fieldPath' => '__name__'], 'direction' => 'ASCENDING']],
+                'limit' => 200,
+            ],
+            'readTime' => '2026-11-30T09:30:00.000Z',
+        ]);
+        $request->setUserResolver(fn () => $this->syncUser());
+        $docs = collect(app(SyncController::class)->runQuery($request)->getData(true))
+            ->filter(fn (array $item): bool => isset($item['document']));
+
+        $this->assertCount(1, $docs);
+        $this->assertSame('CAT-IST', basename($docs->first()['document']['name']));
+    }
+
     private function queryCatalogue(array $overrides = [])
     {
         $structuredQuery = array_merge([
@@ -219,7 +246,7 @@ class CatalogueSyncTest extends TestCase
 
         $request = Request::create('/sync/documents:runQuery', 'POST', [
             'structuredQuery' => $structuredQuery,
-            'readTime' => '2026-11-30T10:05:00+00:00',
+            'readTime' => '2026-11-30T10:05:00+05:30',
         ]);
         $request->setUserResolver(fn () => $this->syncUser());
 

@@ -38,9 +38,16 @@ class SyncController extends Controller
         'business_types',
         'business_sub_types',
         'business_subtype_masters',
+        'category_specification_templates',
+        'central_product_variants',
         'permissions',
         'roles',
     ];
+
+    private static function parseAppTimestamp(string $value): Carbon
+    {
+        return Carbon::parse($value)->setTimezone((string) config('app.timezone', 'UTC'));
+    }
 
     /**
      * Decode Firestore typed field values into native PHP values.
@@ -245,7 +252,7 @@ class SyncController extends Controller
                         if ($existing) {
                             DB::table($collection)->where('id', $id)->update($row);
                         } else {
-                            $row['created_at'] = isset($decoded['createdAt']) ? Carbon::parse($decoded['createdAt']) : $now;
+                            $row['created_at'] = isset($decoded['createdAt']) ? self::parseAppTimestamp((string) $decoded['createdAt']) : $now;
                             DB::table($collection)->insert($row);
                         }
                     }
@@ -725,7 +732,7 @@ class SyncController extends Controller
         if ($existing) {
             DB::table($table)->where('id', $id)->update($row);
         } else {
-            $row['created_at'] = isset($decoded['createdAt']) ? Carbon::parse($decoded['createdAt']) : $now;
+            $row['created_at'] = isset($decoded['createdAt']) ? self::parseAppTimestamp((string) $decoded['createdAt']) : $now;
             DB::table($table)->insert($row);
         }
 
@@ -769,7 +776,7 @@ class SyncController extends Controller
         // time. Changes after this boundary are picked up by the next cursor.
         if (is_string($requestedReadTime) && $requestedReadTime !== '' && Schema::hasColumn($table, 'updated_at')) {
             try {
-                $query->where('updated_at', '<=', Carbon::parse($requestedReadTime));
+                $query->where('updated_at', '<=', self::parseAppTimestamp($requestedReadTime));
             } catch (\Throwable) {
                 // Older clients may send a non-ISO readTime; retain their
                 // existing query behavior rather than rejecting the request.
@@ -801,7 +808,7 @@ class SyncController extends Controller
                 $val = self::decodeValue($filter['value'] ?? null);
                 if (in_array($fieldPath, ['updatedAt', 'createdAt'], true) && is_string($val)) {
                     try {
-                        $val = Carbon::parse($val);
+                        $val = self::parseAppTimestamp($val);
                     } catch (\Throwable) {
                         // Leave malformed legacy values unchanged.
                     }
@@ -908,7 +915,7 @@ class SyncController extends Controller
                 if ($fieldPath === 'updatedAt' && is_array($value)) {
                     $timestamp = $value['timestampValue'] ?? null;
                     if (is_string($timestamp) && $timestamp !== '') {
-                        $cursorUpdatedAt = Carbon::parse($timestamp);
+                        $cursorUpdatedAt = self::parseAppTimestamp($timestamp);
                     }
                 }
             }
@@ -1116,7 +1123,7 @@ class SyncController extends Controller
             if ($since) {
                 // Incremental delta: get records updated since given timestamp
                 try {
-                    $sinceCarbon = Carbon::parse($since)->subSeconds(2);
+                    $sinceCarbon = self::parseAppTimestamp($since)->subSeconds(2);
                     if ($this->columnExists($table, 'updated_at')) {
                         $query->where('updated_at', '>=', $sinceCarbon);
                     }
@@ -1571,18 +1578,25 @@ class SyncController extends Controller
             'business_sub_type_id' => 'businessSubTypeId',
         ] as $column => $field) {
             if (Schema::hasColumn($table, $column)) {
-                $fields[$field] = self::encodeValue($row->{$column} === '' ? null : $row->{$column});
+                $val = $row->{$column} === '' ? null : $row->{$column};
+                if ($val !== null || array_key_exists($field, $fields)) {
+                    $fields[$field] = self::encodeValue($val);
+                }
             }
         }
         if (isset($row->status)) {
             $status = strtoupper((string) $row->status);
             $isDeleted = (isset($row->is_deleted) && (bool) $row->is_deleted) || $status === 'DELETED';
             $fields['status'] = self::encodeValue($status);
-            $fields['isActive'] = self::encodeValue($status === 'ACTIVE' && ! $isDeleted);
+            if (array_key_exists('isActive', $fields)) {
+                $fields['isActive'] = self::encodeValue($status === 'ACTIVE' && ! $isDeleted);
+            }
         }
         if (isset($row->is_deleted)) {
             $isDeleted = (bool) $row->is_deleted || strtoupper((string) ($row->status ?? '')) === 'DELETED';
-            $fields['isDeleted'] = self::encodeValue($isDeleted);
+            if ($isDeleted || array_key_exists('isDeleted', $fields)) {
+                $fields['isDeleted'] = self::encodeValue($isDeleted);
+            }
             if ($isDeleted && isset($row->updated_at)) {
                 $fields['deletedAt'] = [
                     'timestampValue' => Carbon::parse($row->updated_at)->toIso8601String(),
