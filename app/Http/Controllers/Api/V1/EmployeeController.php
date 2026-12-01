@@ -9,6 +9,7 @@ use App\Services\EmployeePermissionService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Str;
 
 class EmployeeController extends Controller
@@ -307,6 +308,10 @@ class EmployeeController extends Controller
         $businessIds = $this->canonicalBusinessIds($businessIds);
         $outletIds = $this->canonicalOutletIds($outletIds);
 
+        if (! $isStaffCreator && $user->isAdmin() && $businessIds !== []) {
+            $ownerUid = $this->resolveBusinessOwnerUid($businessIds, (string) $user->id);
+        }
+
         $roleIds = $validated['roleIds'] ?? (! empty($validated['roleId']) ? [$validated['roleId']] : ['ROLE_STAFF']);
         $permissionIds = $validated['permissionIds'] ?? [];
         $revokedPermissionIds = $validated['revoked_permission_ids'] ?? $validated['revokedPermissionIds'] ?? [];
@@ -391,6 +396,10 @@ class EmployeeController extends Controller
             'employeeId' => $employeeId,
             'uid' => $uid,
             'ownerUid' => $ownerUid,
+            'createdByUid' => (string) $user->id,
+            'createdByName' => (string) $user->name,
+            'createdByEmail' => (string) $user->email,
+            'createdByRole' => strtoupper((string) $user->role),
             'name' => $name,
             'email' => $email,
             'mobile' => $mobile,
@@ -407,7 +416,8 @@ class EmployeeController extends Controller
             'updatedAt' => $now,
         ];
 
-        DB::transaction(function () use ($loginEnabled, $email, $name, $mobile, $businessIds, $validated, $employeeId, $status, $nowDateTime, &$uid, &$fields): void {
+        $creatorId = (string) $user->id;
+        DB::transaction(function () use ($loginEnabled, $email, $name, $mobile, $businessIds, $validated, $employeeId, $status, $nowDateTime, $creatorId, &$uid, &$fields): void {
             if ($loginEnabled) {
                 $staffUser = new User;
                 $staffUser->name = $name;
@@ -419,6 +429,9 @@ class EmployeeController extends Controller
                 $staffUser->email_verified_at = now();
                 $staffUser->activated_at = $status === 'active' ? now() : null;
                 $staffUser->business_id = $businessIds[0] ?? null;
+                if (Schema::hasColumn('users', 'created_by')) {
+                    $staffUser->created_by = $creatorId;
+                }
                 $staffUser->save();
                 $uid = (string) $staffUser->id;
                 $fields['uid'] = $uid;
@@ -598,6 +611,7 @@ class EmployeeController extends Controller
                 $staffUser->email = strtolower((string) ($fields['email'] ?? ''));
             }
 
+            $isNewStaffUser = $staffUser === null;
             $staffUser ??= new User;
             $staffUser->name = (string) ($fields['name'] ?? '');
             $staffUser->email = strtolower((string) ($fields['email'] ?? ''));
@@ -608,10 +622,19 @@ class EmployeeController extends Controller
             $staffUser->email_verified_at ??= now();
             $staffUser->activated_at = $staffUser->status === 'ACTIVE' ? now() : null;
             $staffUser->business_id = ($fields['businessIds'][0] ?? null);
+            if ($isNewStaffUser && Schema::hasColumn('users', 'created_by')) {
+                $staffUser->created_by = (string) $actor->id;
+            }
             $staffUser->save();
 
             $fields['uid'] = (string) $staffUser->id;
             $fields['loginEnabled'] = true;
+            if ($isNewStaffUser) {
+                $fields['createdByUid'] = $fields['createdByUid'] ?? (string) $actor->id;
+                $fields['createdByName'] = $fields['createdByName'] ?? (string) $actor->name;
+                $fields['createdByEmail'] = $fields['createdByEmail'] ?? (string) $actor->email;
+                $fields['createdByRole'] = $fields['createdByRole'] ?? strtoupper((string) $actor->role);
+            }
             $payload['fields'] = $fields;
         }
 
@@ -1026,5 +1049,24 @@ class EmployeeController extends Controller
         }
 
         return array_values(array_unique([...$canonical, ...array_diff($ids, $knownAliases)]));
+    }
+
+    /** @param list<string> $businessIds */
+    private function resolveBusinessOwnerUid(array $businessIds, string $fallbackUid): string
+    {
+        foreach (DB::table('businesses')->where('is_deleted', 0)->get() as $row) {
+            $payload = json_decode((string) $row->payload, true) ?: [];
+            $fields = $payload['fields'] ?? $payload;
+            $key = (string) ($fields['businessId'] ?? $row->business_id ?? $row->id);
+            $aliases = array_filter([$key, (string) ($row->business_id ?? ''), (string) $row->id]);
+            if (array_intersect($businessIds, $aliases) !== []) {
+                $ownerUid = (string) ($fields['ownerUid'] ?? $row->owner_uid ?? '');
+                if ($ownerUid !== '') {
+                    return $ownerUid;
+                }
+            }
+        }
+
+        return $fallbackUid;
     }
 }
