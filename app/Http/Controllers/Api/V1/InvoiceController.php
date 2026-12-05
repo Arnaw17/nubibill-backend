@@ -381,6 +381,8 @@ class InvoiceController extends Controller
             'lines.*.selling_price' => 'nullable|integer',
             'lines.*.batch_id' => 'nullable|string',
             'lines.*.rack_id' => 'nullable|string',
+            'lines.*.location_type' => 'nullable|string|in:OUTLET,GODOWN',
+            'lines.*.location_id' => 'nullable|string|max:100',
             'lines.*.aggregate_size' => 'nullable|string',
             'lines.*.grade_quality' => 'nullable|string',
             'lines.*.custom_attributes' => 'nullable|array',

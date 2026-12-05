@@ -340,6 +340,10 @@ class InvoiceCreationService
                 'conversionFactor' => $salesFactor,
                 'batchId' => $item['batch_id'] ?? null,
                 'rackId' => $item['rack_id'] ?? null,
+                'locationType' => strtoupper(trim((string) ($item['location_type'] ?? 'OUTLET'))),
+                'locationId' => isset($item['location_id']) && trim((string) $item['location_id']) !== ''
+                    ? trim((string) $item['location_id'])
+                    : $outletId,
             ];
         }
 
@@ -921,7 +925,63 @@ class InvoiceCreationService
                 ];
                 $pId = $resolvedPid;
                 $invBehaviour = $meta['behaviour'];
-                $target = $stockSvc->inspectStockTarget($businessId, $outletId, $pId, $cleanVId, $invBehaviour);
+                $lineLocType = strtoupper(trim((string) ($line['locationType'] ?? 'OUTLET')));
+                if ($lineLocType !== 'GODOWN') {
+                    $lineLocType = 'OUTLET';
+                }
+                $lineLocId = trim((string) ($line['locationId'] ?? $outletId));
+                if ($lineLocId === '') {
+                    $lineLocId = $outletId;
+                }
+                $lineRackId = isset($line['rackId']) && trim((string) $line['rackId']) !== ''
+                    ? trim((string) $line['rackId'])
+                    : null;
+                if ($lineRackId !== null) {
+                    if ($lineRackId === $lineLocId || $lineRackId === $outletId) {
+                        $lineRackId = null;
+                    } elseif (Schema::hasTable('storage_locations')) {
+                        $rackLocRow = DB::table('storage_locations')
+                            ->where('id', $lineRackId)
+                            ->where('business_id', $businessId)
+                            ->where('is_deleted', 0)
+                            ->first();
+                        if ($rackLocRow) {
+                            $rp = json_decode((string) ($rackLocRow->payload ?? ''), true) ?: [];
+                            $rf = is_array($rp['fields'] ?? null) ? $rp['fields'] : $rp;
+                            $rType = strtoupper(trim((string) ($rf['type'] ?? '')));
+                            if ($rType !== '' && $rType !== 'RACK') {
+                                $lineRackId = null;
+                            }
+                        }
+                    }
+                }
+
+                if ($lineLocType === 'GODOWN') {
+                    $godownRow = DB::table('storage_locations')
+                        ->where('id', $lineLocId)
+                        ->where('business_id', $businessId)
+                        ->where('is_deleted', 0)
+                        ->first();
+                    $gp = $godownRow ? (json_decode((string) ($godownRow->payload ?? ''), true) ?: []) : [];
+                    $gf = is_array($gp['fields'] ?? null) ? $gp['fields'] : $gp;
+                    $gType = strtoupper((string) ($gf['type'] ?? 'GODOWN'));
+                    $gOutlet = (string) ($godownRow->outlet_id ?? $gf['outletId'] ?? '');
+                    if (! $godownRow || $gType !== 'GODOWN' || $gOutlet !== $outletId) {
+                        throw ValidationException::withMessages([
+                            'lines' => "Godown stock must belong to this outlet (or be transferred here) before POS billing for '{$line['name']}'.",
+                        ]);
+                    }
+                }
+
+                $target = $stockSvc->inspectStockTarget(
+                    $businessId,
+                    $outletId,
+                    $pId,
+                    $cleanVId,
+                    $invBehaviour,
+                    $lineLocType,
+                    $lineLocId
+                );
                 $stockRow = $target['canonicalRow'];
                 if (! $stockRow && $pId !== '' && ! $stockSvc->isUnifiedBehaviour($invBehaviour)
                     && $stockSvc->isSandOrGravelCftProduct($meta['fields'] ?? [], [])) {
@@ -930,7 +990,9 @@ class InvoiceCreationService
                         $outletId,
                         $pId,
                         $cleanVId,
-                        InventoryStockService::BEHAVIOUR_UNIFIED_PARENT
+                        InventoryStockService::BEHAVIOUR_UNIFIED_PARENT,
+                        $lineLocType,
+                        $lineLocId
                     );
                     if ($unifiedTarget['canonicalRow']) {
                         $invBehaviour = InventoryStockService::BEHAVIOUR_UNIFIED_PARENT;
@@ -966,8 +1028,17 @@ class InvoiceCreationService
                         $pId,
                         $targetVariantId,
                         $qtyBase,
-                        $costingPolicy
+                        $costingPolicy,
+                        $lineLocType,
+                        $lineLocId,
+                        $lineRackId
                     );
+                    if ($lineRackId !== null && ($allocRes['shortfall'] ?? 0) > 0.0001) {
+                        $availRack = round((float) ($allocRes['totalAllocatedQty'] ?? 0), 3);
+                        throw ValidationException::withMessages([
+                            'lines' => "Insufficient stock in selected rack for '{$line['name']}'. Available in rack: {$availRack} {$baseUnitSymbol}, Requested: {$qtyBase} {$baseUnitSymbol}.",
+                        ]);
+                    }
 
                     if (!empty($allocRes['allocations'])) {
                         $stockSvc->deductBatches($allocRes['allocations']);
@@ -1029,31 +1100,7 @@ class InvoiceCreationService
                         $sbUpdate['inventory_behaviour'] = $invBehaviour;
                     }
                     DB::table('stock_balances')->where('id', $stockRow->id)->update($sbUpdate);
-
-                    if ($stockSvc->isUnifiedBehaviour($invBehaviour)) {
-                        foreach ($target['allRows'] as $extraRow) {
-                            if ((string) $extraRow->id === (string) $stockRow->id) {
-                                continue;
-                            }
-                            $ep = json_decode($extraRow->payload ?? '{}', true) ?: [];
-                            $ef = $ep['fields'] ?? [];
-                            $ef['quantityOnHand'] = 0;
-                            $ef['currentStock'] = 0;
-                            $ef['consolidatedInto'] = $stockRow->id;
-                            $ef['updatedAt'] = $nowStr;
-                            $ep['fields'] = $ef;
-                            $extraUpd = [
-                                'is_deleted' => 1,
-                                'status' => 'CONSOLIDATED',
-                                'updated_at' => $dbNow,
-                                'payload' => json_encode($ep),
-                            ];
-                            if (Schema::hasColumn('stock_balances', 'quantity_on_hand')) {
-                                $extraUpd['quantity_on_hand'] = 0;
-                            }
-                            DB::table('stock_balances')->where('id', $extraRow->id)->update($extraUpd);
-                        }
-                    }
+                    $stockSvc->consolidateExtraBalanceRows($stockRow, $target['allRows'], $nowStr, $dbNow);
 
                     $movementId = 'STM-'.strtoupper(Str::random(24));
                     $primaryBatchId = !empty($allocRes['allocations']) ? $allocRes['allocations'][0]['batch_id'] : null;
@@ -1079,6 +1126,9 @@ class InvoiceCreationService
                                 'movementId' => $movementId,
                                 'businessId' => $businessId,
                                 'outletId' => $outletId,
+                                'locationType' => $lineLocType,
+                                'locationId' => $lineLocId,
+                                'rackId' => $lineRackId,
                                 'productId' => $pId ?: $targetVariantId,
                                 'variantId' => $targetVariantId,
                                 'originalVariantId' => $vId ?: null,
@@ -1114,6 +1164,10 @@ class InvoiceCreationService
                         $movInsert['inventory_behaviour'] = $invBehaviour;
                     }
                     DB::table('stock_movements')->insert($movInsert);
+                } elseif ($lineLocType === 'GODOWN') {
+                    throw ValidationException::withMessages([
+                        'lines' => "No available stock for '{$line['name']}' in the selected godown.",
+                    ]);
                 }
             }
 

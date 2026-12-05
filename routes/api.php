@@ -27,6 +27,7 @@ use App\Http\Controllers\Api\V1\ReportController;
 use App\Http\Controllers\Api\V1\ReturnController;
 use App\Http\Controllers\Api\V1\ReturnReasonController;
 use App\Http\Controllers\Api\V1\ServiceRecipeController;
+use App\Http\Controllers\Api\V1\StockTransferController;
 use App\Http\Controllers\Api\V1\StorageController;
 use App\Http\Controllers\Api\V1\ComplaintController;
 use App\Http\Controllers\Api\V1\SuperAdminMasterDataController;
@@ -263,7 +264,11 @@ Route::prefix('v1')->group(function () {
         Route::post('/storage/racks/batch', [StorageController::class, 'batchCreateRacks'])
             ->middleware('permission:rack.create,godown.create,storage.create');
         Route::get('/storage/stock-buckets', [StorageController::class, 'stockBuckets'])
-            ->middleware('permission:godown.view,godown.read,storage,inventory.view');
+            ->middleware('permission:godown.view,godown.read,storage,inventory.view,inventory.read');
+        Route::get('/storage/ledger', [StorageController::class, 'productLedger'])
+            ->middleware('permission:godown.view,godown.read,storage,inventory.view,inventory.read,stock_movement.read,reports');
+        Route::get('/storage/locations/{id}/stock', [StorageController::class, 'locationStock'])
+            ->middleware('permission:godown.view,godown.read,storage,inventory.view,inventory.read');
         Route::get('/storage/locations/{id}', [StorageController::class, 'show'])
             ->middleware('permission:godown.view,godown.read,storage,rack.read');
         Route::put('/storage/locations/{id}', [StorageController::class, 'update'])
@@ -272,6 +277,16 @@ Route::prefix('v1')->group(function () {
             ->middleware('permission:godown.delete,rack.delete,godown.manage');
 
         // Inventory, Stock Balances & Batch Movement Routes
+        Route::get('/inventory/transfers', [StockTransferController::class, 'index'])
+            ->middleware('permission:inventory.read,inventory.view,inventory.transfer,godown.read,godown.view,stock_movement.read,inventory');
+        Route::get('/inventory/transfers/{id}', [StockTransferController::class, 'show'])
+            ->middleware('permission:inventory.read,inventory.view,inventory.transfer,godown.read,godown.view,stock_movement.read,inventory');
+        Route::post('/inventory/transfers', [StockTransferController::class, 'store'])
+            ->middleware('permission:inventory.transfer,inventory.adjust,stock_movement.create,godown.update');
+        Route::post('/inventory/transfers/{id}/receive', [StockTransferController::class, 'receive'])
+            ->middleware('permission:inventory.transfer,inventory.adjust,stock_movement.create,godown.update');
+        Route::post('/inventory/transfers/{id}/cancel', [StockTransferController::class, 'cancel'])
+            ->middleware('permission:inventory.transfer,inventory.adjust,stock_movement.create,godown.update');
         Route::get('/inventory/stock', [InventoryController::class, 'stock'])
             ->middleware('permission:inventory.read,inventory.view,inventory,products,billing');
         Route::post('/inventory/reconcile-cft', [InventoryController::class, 'reconcileCft'])

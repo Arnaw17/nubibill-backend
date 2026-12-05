@@ -1045,6 +1045,7 @@ class SyncController extends Controller
             'outlet_products',
             'stock_balances',
             'stock_movements',
+            'stock_transfers',
             'inventory_transactions',
             'inventory_batches',
             'inventory_batch_movements',

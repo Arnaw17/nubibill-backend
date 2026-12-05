@@ -320,9 +320,13 @@ class PurchaseController extends Controller
                 'selling_price' => $ri['selling_price'] ?? $ri['sellingPrice'] ?? 0,
                 'mrp' => $ri['mrp'] ?? 0,
                 'barcode' => $ri['barcode'] ?? $ri['barcodeSnapshot'] ?? null,
-                'batch_number' => $ri['batch_number'] ?? $ri['batchNumber'] ?? null,
-                'manufacturing_date' => $ri['manufacturing_date'] ?? $ri['manufacturingDate'] ?? null,
-                'expiry_date' => $ri['expiry_date'] ?? $ri['expiryDate'] ?? null,
+                'batch_number' => $ri['batch_number'] ?? $ri['batchNumber'] ?? $ri['internal_batch_no'] ?? $ri['internalBatchNo'] ?? null,
+                'supplier_lot_no' => $ri['supplier_lot_no'] ?? $ri['supplierLotNo'] ?? null,
+                'manufacturing_date' => $ri['manufacturing_date'] ?? $ri['manufacturingDate'] ?? $ri['mfg_date'] ?? null,
+                'expiry_date' => $ri['expiry_date'] ?? $ri['expiryDate'] ?? $ri['exp_date'] ?? null,
+                'storage_type' => $ri['storage_type'] ?? $ri['storageType'] ?? null,
+                'storage_location_id' => $ri['storage_location_id'] ?? $ri['storageLocationId'] ?? null,
+                'rack_id' => $ri['rack_id'] ?? $ri['rackId'] ?? null,
             ];
         }
 
@@ -386,6 +390,10 @@ class PurchaseController extends Controller
             'items.*.grade_quality' => 'nullable|string',
             'items.*.custom_attributes' => 'nullable|array',
             'items.*.attribute_values' => 'nullable|array',
+            'items.*.supplier_lot_no' => 'nullable|string|max:100',
+            'items.*.storage_type' => 'nullable|string|max:32',
+            'items.*.storage_location_id' => 'nullable|string|max:100',
+            'items.*.rack_id' => 'nullable|string|max:100',
         ]);
 
         $businessId = $validated['business_id'];
@@ -932,9 +940,15 @@ class PurchaseController extends Controller
                     }
                     $effectiveRateForBalance = $effectiveBaseCostPaise > 0 ? $effectiveBaseCostPaise : $rate;
 
+                    $storageTarget = $this->resolveStorageTarget($businessId, $outletId, $item);
+                    $bStorageType = $storageTarget['locationType'];
+                    $bStorageLocationId = $storageTarget['locationId'];
+                    $bRackId = $storageTarget['rackId'];
+                    $bOutletId = $storageTarget['outletId'];
+
                     $stockResult = $this->upsertStockBalanceOnPurchase(
                         $businessId,
-                        $outletId,
+                        $bOutletId,
                         $userId,
                         $pId,
                         $vId,
@@ -943,7 +957,10 @@ class PurchaseController extends Controller
                         $effectiveRateForBalance,
                         $item['baseUnitId'] ?? null,
                         $now,
-                        $dbNow
+                        $dbNow,
+                        $bStorageType,
+                        $bStorageLocationId,
+                        $bRackId
                     );
                     $newStock = $stockResult['newStockMilli'];
                     $invBehaviour = $stockResult['behaviour'] ?? 'SEPARATE_VARIANT';
@@ -954,7 +971,7 @@ class PurchaseController extends Controller
                         'id' => $movementId,
                         'document_path' => "stock_movements/{$movementId}",
                         'business_id' => $businessId,
-                        'outlet_id' => $outletId,
+                        'outlet_id' => $bOutletId,
                         'product_id' => $pId ?: $vId,
                         'variant_id' => $stockResult['targetVariantId'],
                         'type' => 'purchase',
@@ -971,7 +988,10 @@ class PurchaseController extends Controller
                             'fields' => [
                                 'movementId' => $movementId,
                                 'businessId' => $businessId,
-                                'outletId' => $outletId,
+                                'outletId' => $bOutletId,
+                                'locationType' => $bStorageType,
+                                'locationId' => $bStorageLocationId,
+                                'rackId' => $bRackId,
                                 'productId' => $pId ?: $vId,
                                 'variantId' => $stockResult['targetVariantId'],
                                 'originalVariantId' => $vId ?: null,
@@ -1019,7 +1039,7 @@ class PurchaseController extends Controller
                         'id' => $autoBatchId,
                         'document_path' => "inventory_batches/{$autoBatchId}",
                         'business_id' => $businessId,
-                        'outlet_id' => $outletId,
+                        'outlet_id' => $bOutletId,
                         'product_id' => $pId ?: $vId,
                         'status' => 'ACTIVE',
                         'created_at' => $dbNow,
@@ -1030,6 +1050,7 @@ class PurchaseController extends Controller
                             'batchNumber' => $batchNumber,
                             'productId' => $pId ?: $vId,
                             'variantId' => $stockResult['targetVariantId'],
+                            'outletId' => $bOutletId,
                             'inventoryBehaviour' => $invBehaviour,
                             'purchaseBillId' => $purchaseBillId,
                             'purchaseOptionId' => $purchaseOptionId,
@@ -1037,6 +1058,8 @@ class PurchaseController extends Controller
                             'originalInvoiceNumber' => $purchaseNumber,
                             'originalQuantity' => $baseQtyUnits,
                             'availableQuantity' => $baseQtyUnits,
+                            'receivedQty' => $baseQuantity,
+                            'availableQty' => $baseQuantity,
                             'soldQuantity' => 0,
                             'unitId' => $item['baseUnitId'] ?? null,
                             'unitSymbol' => $baseUnitSymbol,
@@ -1045,6 +1068,9 @@ class PurchaseController extends Controller
                             'effectiveBaseUnitCost' => $effectiveBaseCostPaise,
                             'mfgDate' => $batchMfgDate,
                             'expiryDate' => $batchExpiryDate,
+                            'storageType' => $bStorageType,
+                            'storageLocationId' => $bStorageLocationId,
+                            'rackId' => $bRackId,
                             'isHistorical' => false,
                             'status' => 'ACTIVE',
                         ]]),
@@ -1091,6 +1117,15 @@ class PurchaseController extends Controller
                     if (Schema::hasColumn('inventory_batches', 'purchase_date')) {
                         $pcBatchData['purchase_date'] = $purDateStr;
                     }
+                    if (Schema::hasColumn('inventory_batches', 'storage_type')) {
+                        $pcBatchData['storage_type'] = $bStorageType;
+                    }
+                    if (Schema::hasColumn('inventory_batches', 'storage_location_id')) {
+                        $pcBatchData['storage_location_id'] = $bStorageLocationId;
+                    }
+                    if (Schema::hasColumn('inventory_batches', 'rack_id')) {
+                        $pcBatchData['rack_id'] = $bRackId;
+                    }
 
                     DB::table('inventory_batches')->insert($pcBatchData);
 
@@ -1099,7 +1134,7 @@ class PurchaseController extends Controller
                         'id' => $ibmId,
                         'document_path' => "inventory_batch_movements/{$ibmId}",
                         'business_id' => $businessId,
-                        'outlet_id' => $outletId,
+                        'outlet_id' => $bOutletId,
                         'product_id' => $pId ?: $vId,
                         'status' => 'ACTIVE',
                         'created_at' => $dbNow,
@@ -1200,11 +1235,12 @@ class PurchaseController extends Controller
                         }
                     }
 
-                    // Ensure placement in outlet_products
-                    if ($pId) {
+                    // Ensure placement in outlet_products only when received directly into an outlet
+                    if ($pId && $bStorageType !== 'GODOWN') {
+                        $targetPlacementOutletId = $bOutletId ?: $outletId;
                         $outletProd = DB::table('outlet_products')
                             ->where('business_id', $businessId)
-                            ->where('outlet_id', $outletId)
+                            ->where('outlet_id', $targetPlacementOutletId)
                             ->where('payload->fields->productId', $pId)
                             ->first();
 
@@ -1223,11 +1259,11 @@ class PurchaseController extends Controller
                                 ]);
                             }
                         } else {
-                            $opId = "OP-{$pId}-{$outletId}";
+                            $opId = "OP-{$pId}-{$targetPlacementOutletId}";
                             $opFields = [
                                 'outletProductId' => $opId,
                                 'businessId' => $businessId,
-                                'outletId' => $outletId,
+                                'outletId' => $targetPlacementOutletId,
                                 'productId' => $pId,
                                 'variantIds' => [$vId],
                                 'status' => 'ACTIVE',
@@ -1239,7 +1275,7 @@ class PurchaseController extends Controller
                                 'id' => $opId,
                                 'document_path' => "outlet_products/{$opId}",
                                 'business_id' => $businessId,
-                                'outlet_id' => $outletId,
+                                'outlet_id' => $targetPlacementOutletId,
                                 'status' => 'ACTIVE',
                                 'created_at' => $dbNow,
                                 'updated_at' => $dbNow,
@@ -1565,9 +1601,15 @@ class PurchaseController extends Controller
                     continue;
                 }
 
+                $storageTarget = $this->resolveStorageTarget($businessId, $outletId, $item);
+                $bStorageType = $storageTarget['locationType'];
+                $bStorageLocationId = $storageTarget['locationId'];
+                $bRackId = $storageTarget['rackId'];
+                $bOutletId = $storageTarget['outletId'];
+
                 $stockResult = $this->upsertStockBalanceOnPurchase(
                     $businessId,
-                    $outletId,
+                    $bOutletId,
                     $userId,
                     $pId,
                     $vId,
@@ -1576,7 +1618,10 @@ class PurchaseController extends Controller
                     $effectiveBaseCostPaise > 0 ? $effectiveBaseCostPaise : $rate,
                     $item['baseUnitId'] ?? null,
                     $now,
-                    $dbNow
+                    $dbNow,
+                    $bStorageType,
+                    $bStorageLocationId,
+                    $bRackId
                 );
                 $meta = $pId !== '' ? $stockSvc->resolveProductMeta($businessId, $pId) : ['behaviour' => 'SEPARATE_VARIANT'];
                 $isUnified = $stockSvc->isUnifiedBehaviour($meta['behaviour']);
@@ -1645,63 +1690,86 @@ class PurchaseController extends Controller
                 // Inventory Batches and Movements
                 $itemId = (string) ($item['purchaseItemId'] ?? $item['goodsReceiptItemId'] ?? ('LINE_'.Str::random(16)));
                 $batchId = "BATCH_{$id}_{$itemId}";
-                $bStorageType = $item['storageType'] ?? $item['storage_type'] ?? 'OUTLET';
-                $bStorageLocationId = $item['storageLocationId'] ?? $item['storage_location_id'] ?? $outletId;
-                $bRackId = $item['rackId'] ?? $item['rack_id'] ?? null;
                 $bSupplierLotNo = $item['supplierLotNo'] ?? $item['supplier_lot_no'] ?? null;
-                $bInternalBatchNo = $item['internalBatchNo'] ?? $item['internal_batch_no'] ?? $item['batch_number'] ?? $bSupplierLotNo;
+                $bInternalBatchNo = $item['internalBatchNo'] ?? $item['internal_batch_no'] ?? $item['batch_number'] ?? $bSupplierLotNo ?? ('BAT-'.strtoupper(Str::random(6)));
                 $bMfgDate = $item['manufacturingDate'] ?? $item['manufacturing_date'] ?? $item['mfg_date'] ?? null;
                 $bExpDate = $item['expiryDate'] ?? $item['expiry_date'] ?? $item['exp_date'] ?? null;
+                $batchBaseUnits = $this->unitService->fromMilliUnits($baseQuantity);
+                $batchCostPaise = $effectiveBaseCostPaise > 0 ? $effectiveBaseCostPaise : $rate;
 
                 if (Schema::hasTable('inventory_batches')) {
-                    DB::table('inventory_batches')->updateOrInsert(
-                        ['id' => $batchId],
-                        [
-                            'document_path' => "inventory_batches/{$batchId}",
-                            'business_id' => $businessId,
-                            'outlet_id' => $outletId,
-                            'tenant_id' => $userId,
-                            'product_id' => $pId,
+                    $batchInsert = [
+                        'document_path' => "inventory_batches/{$batchId}",
+                        'business_id' => $businessId,
+                        'outlet_id' => $bOutletId,
+                        'tenant_id' => $userId,
+                        'product_id' => $pId,
+                        'status' => 'AVAILABLE',
+                        'created_at' => $dbNow,
+                        'updated_at' => $dbNow,
+                        'is_deleted' => 0,
+                        'payload' => json_encode(['fields' => [
+                            'batchId' => $batchId,
+                            'tenantId' => $userId,
+                            'businessId' => $businessId,
+                            'outletId' => $bOutletId,
+                            'purchaseId' => $id,
+                            'purchaseBillId' => $id,
+                            'purchaseItemId' => $itemId,
+                            'supplierId' => $supplierId,
+                            'productId' => $pId,
+                            'variantId' => $stockResult['targetVariantId'],
+                            'barcodeSnapshot' => $item['barcode'] ?? null,
+                            'barcode' => $item['barcode'] ?? null,
+                            'internalBatchNo' => $bInternalBatchNo,
+                            'batchNumber' => $bInternalBatchNo,
+                            'supplierLotNo' => $bSupplierLotNo,
+                            'receivedQty' => $baseQuantity,
+                            'availableQty' => $baseQuantity,
+                            'availableQuantity' => $batchBaseUnits,
+                            'originalQuantity' => $batchBaseUnits,
+                            'purchaseRate' => $batchCostPaise,
+                            'effectiveBaseUnitCost' => $batchCostPaise,
+                            'mrp' => (int) ($item['mrp'] ?? 0),
+                            'sellingPrice' => (int) ($item['sellingPrice'] ?? 0),
+                            'manufacturingDate' => $bMfgDate,
+                            'mfgDate' => $bMfgDate,
+                            'expiryDate' => $bExpDate,
+                            'storageType' => $bStorageType,
+                            'storageLocationId' => $bStorageLocationId,
+                            'rackId' => $bRackId,
+                            'receivedDate' => $now,
                             'status' => 'AVAILABLE',
-                            'created_at' => $dbNow,
-                            'updated_at' => $dbNow,
-                            'is_deleted' => 0,
-                            'payload' => json_encode(['fields' => [
-                                'batchId' => $batchId,
-                                'tenantId' => $userId,
-                                'businessId' => $businessId,
-                                'outletId' => $outletId,
-                                'purchaseId' => $id,
-                                'purchaseBillId' => $id,
-                                'purchaseItemId' => $itemId,
-                                'supplierId' => $supplierId,
-                                'productId' => $pId,
-                                'variantId' => $vId,
-                                'barcodeSnapshot' => $item['barcode'] ?? null,
-                                'barcode' => $item['barcode'] ?? null,
-                                'internalBatchNo' => $bInternalBatchNo,
-                                'batchNumber' => $bInternalBatchNo,
-                                'supplierLotNo' => $bSupplierLotNo,
-                                'receivedQty' => $baseQuantity,
-                                'availableQty' => $baseQuantity,
-                                'availableQuantity' => $baseQuantity,
-                                'purchaseRate' => $rate,
-                                'mrp' => (int) ($item['mrp'] ?? 0),
-                                'sellingPrice' => (int) ($item['sellingPrice'] ?? 0),
-                                'manufacturingDate' => $bMfgDate,
-                                'mfgDate' => $bMfgDate,
-                                'expiryDate' => $bExpDate,
-                                'storageType' => $bStorageType,
-                                'storageLocationId' => $bStorageLocationId,
-                                'rackId' => $bRackId,
-                                'receivedDate' => $now,
-                                'status' => 'AVAILABLE',
-                                'isDeleted' => false,
-                                'createdAt' => $now,
-                                'updatedAt' => $now,
-                            ]]),
-                        ]
-                    );
+                            'isDeleted' => false,
+                            'createdAt' => $now,
+                            'updatedAt' => $now,
+                        ]]),
+                    ];
+                    if (Schema::hasColumn('inventory_batches', 'variant_id')) {
+                        $batchInsert['variant_id'] = $stockResult['targetVariantId'];
+                    }
+                    if (Schema::hasColumn('inventory_batches', 'batch_number')) {
+                        $batchInsert['batch_number'] = $bInternalBatchNo;
+                    }
+                    if (Schema::hasColumn('inventory_batches', 'cost_per_base_unit')) {
+                        $batchInsert['cost_per_base_unit'] = $batchCostPaise;
+                    }
+                    if (Schema::hasColumn('inventory_batches', 'initial_quantity')) {
+                        $batchInsert['initial_quantity'] = $batchBaseUnits;
+                    }
+                    if (Schema::hasColumn('inventory_batches', 'remaining_quantity')) {
+                        $batchInsert['remaining_quantity'] = $batchBaseUnits;
+                    }
+                    if (Schema::hasColumn('inventory_batches', 'storage_type')) {
+                        $batchInsert['storage_type'] = $bStorageType;
+                    }
+                    if (Schema::hasColumn('inventory_batches', 'storage_location_id')) {
+                        $batchInsert['storage_location_id'] = $bStorageLocationId;
+                    }
+                    if (Schema::hasColumn('inventory_batches', 'rack_id')) {
+                        $batchInsert['rack_id'] = $bRackId;
+                    }
+                    DB::table('inventory_batches')->updateOrInsert(['id' => $batchId], $batchInsert);
                 }
 
                 if (Schema::hasTable('inventory_batch_movements')) {
@@ -1711,7 +1779,7 @@ class PurchaseController extends Controller
                         [
                             'document_path' => "inventory_batch_movements/{$movementId}",
                             'business_id' => $businessId,
-                            'outlet_id' => $outletId,
+                            'outlet_id' => $bOutletId,
                             'tenant_id' => $userId,
                             'product_id' => $pId,
                             'status' => 'COMPLETED',
@@ -1775,14 +1843,61 @@ class PurchaseController extends Controller
     }
 
     /**
+     * Resolve normalized locationType/locationId/outletId/rackId for a purchase item.
+     *
+     * @return array{locationType:string,locationId:string,outletId:?string,rackId:?string}
+     */
+    private function resolveStorageTarget(string $businessId, string $billOutletId, array $item): array
+    {
+        $rawType = strtoupper(trim((string) ($item['storageType'] ?? $item['storage_type'] ?? 'OUTLET')));
+        $rawLocId = trim((string) ($item['storageLocationId'] ?? $item['storage_location_id'] ?? ''));
+        $rackId = $item['rackId'] ?? $item['rack_id'] ?? null;
+        if (is_string($rackId) && trim($rackId) === '') {
+            $rackId = null;
+        }
+
+        if ($rawType === 'GODOWN' && $rawLocId !== '') {
+            $godown = DB::table('storage_locations')
+                ->where('id', $rawLocId)
+                ->where('business_id', $businessId)
+                ->where('is_deleted', 0)
+                ->first();
+            $godownOutletId = $godown ? ($godown->outlet_id ?: null) : null;
+            if (! $godownOutletId && $godown) {
+                $gPayload = json_decode($godown->payload ?? '{}', true) ?: [];
+                $gFields = $gPayload['fields'] ?? $gPayload;
+                $scope = strtoupper((string) ($gFields['godownScope'] ?? ''));
+                if ($scope === 'OUTLET' && ! empty($gFields['outletId'])) {
+                    $godownOutletId = (string) $gFields['outletId'];
+                }
+            }
+
+            return [
+                'locationType' => 'GODOWN',
+                'locationId' => $rawLocId,
+                'outletId' => $godownOutletId,
+                'rackId' => $rackId,
+            ];
+        }
+
+        $targetOutletId = $rawLocId !== '' ? $rawLocId : $billOutletId;
+
+        return [
+            'locationType' => 'OUTLET',
+            'locationId' => $targetOutletId,
+            'outletId' => $targetOutletId,
+            'rackId' => $rackId,
+        ];
+    }
+
+    /**
      * Upsert stock balance in base milli-units without ambiguous <500 heuristics.
      *
-    /**
      * @return array{targetVariantId: string, newStockMilli: int, behaviour: string}
      */
     private function upsertStockBalanceOnPurchase(
         string $businessId,
-        string $outletId,
+        ?string $outletId,
         string $userId,
         ?string $productId,
         string $variantId,
@@ -1791,7 +1906,10 @@ class PurchaseController extends Controller
         int $rate,
         ?string $baseUnitId,
         string $now,
-        $dbNow
+        $dbNow,
+        string $locationType = 'OUTLET',
+        ?string $locationId = null,
+        ?string $rackId = null
     ): array {
         $stockSvc = new InventoryStockService($this->unitService);
         $meta = ! empty($productId)
@@ -1801,11 +1919,29 @@ class PurchaseController extends Controller
                 'baseUnitId' => $baseUnitId ?? 'UNIT',
             ];
         $behaviour = $meta['behaviour'];
-        $target = $stockSvc->inspectStockTarget($businessId, $outletId, (string) $productId, $variantId, $behaviour);
+        $effectiveLocType = strtoupper(trim($locationType)) === 'GODOWN' ? 'GODOWN' : 'OUTLET';
+        $effectiveLocId = $locationId ?: (string) $outletId;
+        $target = $stockSvc->inspectStockTarget(
+            $businessId,
+            (string) ($outletId ?? ''),
+            (string) $productId,
+            $variantId,
+            $behaviour,
+            $effectiveLocType,
+            $effectiveLocId
+        );
         $targetVariantId = $target['canonicalVariantId'] ?: $variantId;
         $stockRow = $target['canonicalRow'];
         $resolvedBaseUnitId = $baseUnitId ?: $meta['baseUnitId'];
-        $stockBalId = $stockRow ? (string) $stockRow->id : "{$userId}_{$outletId}_{$targetVariantId}";
+        $stockBalId = $stockRow
+            ? (string) $stockRow->id
+            : $stockSvc->buildStockBalanceId(
+                (string) $userId,
+                $businessId,
+                $effectiveLocType,
+                (string) $effectiveLocId,
+                (string) $targetVariantId
+            );
 
         if ($stockRow) {
             $currStock = $target['totalMilli'];
@@ -1822,6 +1958,12 @@ class PurchaseController extends Controller
 
             $sbFields['productId'] = $productId ?: ($sbFields['productId'] ?? null);
             $sbFields['variantId'] = $targetVariantId;
+            $sbFields['outletId'] = $outletId;
+            $sbFields['locationType'] = $effectiveLocType;
+            $sbFields['locationId'] = $effectiveLocId;
+            if ($rackId !== null) {
+                $sbFields['rackId'] = $rackId;
+            }
             $sbFields['inventoryBehaviour'] = $behaviour;
             $sbFields['quantityOnHand'] = $newStock;
             $sbFields['currentStock'] = $newStock;
@@ -1854,32 +1996,17 @@ class PurchaseController extends Controller
             if (Schema::hasColumn('stock_balances', 'inventory_behaviour')) {
                 $upd['inventory_behaviour'] = $behaviour;
             }
-            DB::table('stock_balances')->where('id', $stockRow->id)->update($upd);
-
-            if ($stockSvc->isUnifiedBehaviour($behaviour)) {
-                foreach ($target['allRows'] as $extraRow) {
-                    if ((string) $extraRow->id === (string) $stockRow->id) {
-                        continue;
-                    }
-                    $ep = json_decode($extraRow->payload ?? '{}', true) ?: [];
-                    $ef = $ep['fields'] ?? [];
-                    $ef['quantityOnHand'] = 0;
-                    $ef['currentStock'] = 0;
-                    $ef['consolidatedInto'] = $stockRow->id;
-                    $ef['updatedAt'] = $now;
-                    $ep['fields'] = $ef;
-                    $extraUpd = [
-                        'is_deleted' => 1,
-                        'status' => 'CONSOLIDATED',
-                        'updated_at' => $dbNow,
-                        'payload' => json_encode($ep),
-                    ];
-                    if (Schema::hasColumn('stock_balances', 'quantity_on_hand')) {
-                        $extraUpd['quantity_on_hand'] = 0;
-                    }
-                    DB::table('stock_balances')->where('id', $extraRow->id)->update($extraUpd);
-                }
+            if (Schema::hasColumn('stock_balances', 'location_type')) {
+                $upd['location_type'] = $effectiveLocType;
             }
+            if (Schema::hasColumn('stock_balances', 'location_id')) {
+                $upd['location_id'] = $effectiveLocId;
+            }
+            if (Schema::hasColumn('stock_balances', 'rack_id') && $rackId !== null) {
+                $upd['rack_id'] = $rackId;
+            }
+            DB::table('stock_balances')->where('id', $stockRow->id)->update($upd);
+            $stockSvc->consolidateExtraBalanceRows($stockRow, $target['allRows'], $now, $dbNow);
 
             return ['targetVariantId' => $targetVariantId, 'newStockMilli' => $newStock, 'behaviour' => $behaviour];
         }
@@ -1891,6 +2018,9 @@ class PurchaseController extends Controller
             'tenantId' => $userId,
             'businessId' => $businessId,
             'outletId' => $outletId,
+            'locationType' => $effectiveLocType,
+            'locationId' => $effectiveLocId,
+            'rackId' => $rackId,
             'variantId' => $targetVariantId,
             'productId' => $productId,
             'inventoryBehaviour' => $behaviour,
@@ -1929,6 +2059,15 @@ class PurchaseController extends Controller
         }
         if (Schema::hasColumn('stock_balances', 'inventory_behaviour')) {
             $ins['inventory_behaviour'] = $behaviour;
+        }
+        if (Schema::hasColumn('stock_balances', 'location_type')) {
+            $ins['location_type'] = $effectiveLocType;
+        }
+        if (Schema::hasColumn('stock_balances', 'location_id')) {
+            $ins['location_id'] = $effectiveLocId;
+        }
+        if (Schema::hasColumn('stock_balances', 'rack_id')) {
+            $ins['rack_id'] = $rackId;
         }
         DB::table('stock_balances')->insert($ins);
 
